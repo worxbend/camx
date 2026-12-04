@@ -1,0 +1,239 @@
+{
+  "name": "CAMX Mini",
+  "units": "mm, g, deg",
+  "printer": {
+    "model": "Bambu Lab A1 mini",
+    "bed": [
+      180,
+      180,
+      180
+    ],
+    "margin": 8,
+    "nozzle": 0.4,
+    "layer": 0.2,
+    "material": "PLA"
+  },
+  "fit": {
+    "sliding": 0.3,
+    "moving": 1.0,
+    "camera_side": 0.8,
+    "shaft_diametral": 0.15,
+    "gap": 0.4,
+    "locating": 0.2,
+    "press": -0.1
+  },
+  "fasteners": {
+    "m2_pilot": 1.6,
+    "m2_clearance": 2.4,
+    "m3_pilot": 2.5,
+    "m3_clearance": 3.4,
+    "m3_head": [
+      5.6,
+      1.8
+    ],
+    "m2_head": [
+      3.8,
+      1.4
+    ],
+    "screw_length": {
+      "spindle_m2": 3,
+      "pan_motor_m3": 4,
+      "tilt_motor_m3": 6,
+      "bottom_plate_m3": 8
+    }
+  },
+  "motor": {
+    "diameter": 28,
+    "depth": 19,
+    "ear_pitch": 35,
+    "ear_diameter": 7,
+    "ear_hole": 4.2,
+    "ear_thickness": 1.0,
+    "shaft_diameter": 5,
+    "shaft_flats": 3,
+    "shaft_length": 10,
+    "flat_length": 6,
+    "shaft_offset": 8,
+    "boss": [
+      9,
+      1.5
+    ],
+    "wire_box": [
+      17,
+      3,
+      17
+    ],
+    "half_steps_per_rev": 4096,
+    "mass_g": 35,
+    "xh_plug": [
+      14.9,
+      5.8,
+      9.8
+    ]
+  },
+  "boards": {
+    "driver": [
+      35,
+      32,
+      14
+    ],
+    "esp32": [
+      58,
+      29,
+      14
+    ],
+    "usb_c": [
+      12,
+      18,
+      5
+    ],
+    "driver_tape": 1.0,
+        "driver_jst_zone": [
+      15,
+      8,
+      6
+    ],
+    "driver_header_zone": [
+      15,
+      5,
+      3
+    ],
+    "usb_c_plug": [
+      12.5,
+      7.0
+    ],
+    "usb_c_pad": 2.0
+  },
+  "camera": {
+    "width": 52,
+    "depth": 55,
+    "height": 55,
+    "corner_radius": 7,
+    "mass_g": 83,
+    "plug": {
+      "type": "right-angle USB-C, cable exits downward",
+      "width": 12.5,
+      "depth": 8,
+      "above": 4,
+      "below": 14
+    },
+    "cable_diameter": 4,
+    "bend_radius": 20,
+    "cable_margin": 0.3
+  },
+  "base": {
+    "diameter": 92,
+    "wall": 2.0,
+    "floor": 2.0,
+    "interior": 35.2,
+    "deck": 4.0,
+    "shadow_gap": 0.6,
+    "lug_angles": [
+      -25,
+      135,
+      270
+    ],
+    "lug_radius": 38.5,
+    "cable_exit_angle": 65,
+    "foot_angles": [
+      -25,
+      55,
+      135,
+      200,
+      270
+    ],
+    "bottom_chamfer": 1.2
+  },
+  "pan": {
+    "module": 1.0,
+    "pinion_teeth": 14,
+    "ring_teeth": 56,
+    "pressure_angle": 20,
+    "backlash": 0.35,
+    "ring_addendum": 0.7,
+    "pinion_face": 6.3,
+    "motor_angle": 0,
+    "motor_rotation": 65,
+    "minimum": -170,
+    "maximum": 170
+  },
+  "spindle": {
+    "outer": 20,
+    "bore": 15,
+    "flange": 25,
+    "groove": 18,
+    "clip": [
+      23,
+      1.0,
+      14
+    ],
+    "screw_radius": 11.2,
+    "screw_angles": [
+      -110,
+      -30,
+      95
+    ],
+    "land": 1.6,
+    "lead_in": 1.0
+  },
+  "turret": {
+    "height": 16.6,
+    "ceiling": 2.0,
+    "ring_zone": 6.6,
+    "opening": 24.4,
+    "channel": [
+      15.5,
+      7.0
+    ],
+    "top_fillet": 3.0,
+    "slot": [
+      11.5,
+      15.5
+    ],
+    "blend": 3.0
+  },
+  "tilt": {
+    "axis_above_deck": 66.0,
+    "minimum": -30,
+    "maximum": 50,
+    "mechanical_maximum": 90,
+    "cradle_wall": 1.8,
+    "cradle_top": 26,
+    "shaft_tip_gap": 0.4,
+    "boss": [
+      12,
+      6
+    ],
+    "journal": 2.4,
+    "socket": 2.8,
+    "hub": 18,
+    "pod_wall": 1.6,
+    "cap": 1.0,
+    "cap_gap": 0.2,
+    "arm": 3.6,
+    "pin": [
+      6,
+      9,
+      1.0
+    ],
+    "arm_gap": 2.8,
+    "lip": [
+      0.8,
+      2.4
+    ],
+    "cable_notch": [
+      -8,
+      18
+    ],
+    "cap_ribs": [
+      4,
+      0.25
+    ]
+  },
+  "style": {
+    "shell": "#ecebe7",
+    "graphite": "#3b3d42",
+    "accent": "#e3cba8",
+    "camera": "#1d1e21"
+  }
+}

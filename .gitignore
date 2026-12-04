@@ -32,3 +32,4 @@ client/playwright-report/
 firmware/data/
 
 viewer/public/control/
+.pytest_cache/

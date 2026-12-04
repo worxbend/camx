@@ -1,0 +1,15 @@
+# Python 3.14 CAD toolchain for cad/ (versions pinned to the tested environment).
+# Install: uv venv cad/.venv && uv pip install --python cad/.venv/bin/python -r requirements.txt
+build123d==0.13.0
+cadquery-ocp-novtk==8.0.1.1.0
+numpy==2.5.5
+scipy==1.18.1
+trimesh==5.1.1
+matplotlib==3.11.2
+pytest==9.2.0
+# transitive dependencies of build123d, pinned so the toolchain cannot drift
+cadquery-ocp-proxy==8.0.1.1.0
+ezdxf==1.4.5
+lib3mf==2.5.0
+ocpsvg==0.7.0
+ocp-gordon==0.3.1
