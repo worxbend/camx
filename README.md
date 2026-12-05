@@ -5,12 +5,14 @@
 **A pan/tilt head for your webcam that fits in the palm of your hand.**
 
 Two 28BYJ-48 steppers, two ULN2003 drivers and an ESP32, all inside a Ø92 mm base.
-Every part prints on a Bambu Lab A1 mini.
+Every part prints on a Bambu Lab A1 mini. Drive it from your phone: the Android app finds it on your Wi-Fi.
 
 [![CI](https://github.com/worxbend/camx/actions/workflows/ci.yml/badge.svg)](https://github.com/worxbend/camx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/worxbend/camx?include_prereleases&label=release)](https://github.com/worxbend/camx/releases)
 ![CAD](https://img.shields.io/badge/CAD-build123d%200.13-4b5563)
 ![Printer](https://img.shields.io/badge/prints%20on-A1%20mini-4b5563)
+![Firmware](https://img.shields.io/badge/firmware-ESP32%20%C2%B7%20PlatformIO-4b5563)
+![App](https://img.shields.io/badge/app-Kotlin%20Multiplatform%20%C2%B7%20Compose-4b5563)
 
 <img src="docs/images/hero.png" alt="CAMX Mini hero render" width="640">
 
@@ -21,7 +23,7 @@ Every part prints on a Bambu Lab A1 mini.
 </div>
 
 > [!NOTE]
-> **Status: CAD prototype.** The geometry passes 50 automated checks, but nothing has been printed or powered yet.
+> **Status: prototype.** The CAD passes 50 automated checks, the firmware 8 sanitizer test suites, the app 58 tests and an emulator run against the real controller logic. Nothing has been printed, flashed to a board or powered yet.
 > Read [Verified vs not verified](#verified-vs-not-verified) before you print.
 
 ## Why it looks like this
@@ -52,7 +54,8 @@ CAMX Mini packs the same electronics as [CAMX Pro](https://github.com/worxbend/c
 | Pan drive | 4:1 planetary | 4:1 internal ring gear |
 | Tilt drive | 2:1 hidden belt | direct drive |
 | Electronics | 2× 28BYJ-48, 2× ULN2003, ESP32 | same |
-| Firmware pin map | GPIO16-19 pan, 21-23/25 tilt | same |
+| Firmware | ESP32, 2:1 tilt compiled in | same code base and pins, Mini mechanics compiled in (1:1 tilt) |
+| Remote | firmware web panel, web remote, terminal remote | Android app with automatic Wi-Fi discovery |
 
 ## Quick start
 
@@ -60,7 +63,26 @@ CAMX Mini packs the same electronics as [CAMX Pro](https://github.com/worxbend/c
 2. **Print** the 9 parts in PLA with the orientations in the [bill of materials](#bill-of-materials).
 3. **Buy** the parts in the [purchased list](#purchased), including a right-angle USB-C cable for the camera.
 4. **Assemble** in the [assembly order](#assembly-order) and wire per the [wiring table](#wiring).
-5. **Flash** the [CAMX Pro firmware](https://github.com/worxbend/camx-pro/blob/main/firmware/README.md). Pins match, but its tilt math assumes the Pro's 2:1 belt: adjust it for direct drive (1:1) and limit tilt to -30..+50°.
+5. **Flash** the [firmware](firmware/README.md) with your Wi-Fi and API token, then **install** `camx-remote-*.apk` from the release on a phone on the same Wi-Fi.
+
+> [!WARNING]
+> Do not flash the CAMX Pro firmware onto a Mini. It compiles in a 2:1 tilt belt, so every tilt command would move the Mini twice as far as asked and could drive the camera into the turret. The firmware here is generated from this repo's CAD.
+
+## Remote app
+
+| Discover | Remote |
+|:---:|:---:|
+| <img src="docs/images/app-discover.png" alt="CAMX Remote discovery screen" width="270"> | <img src="docs/images/app-remote.png" alt="CAMX Remote control screen" width="270"> |
+
+A Kotlin Multiplatform app with a Jetpack Compose UI in [`android/`](android/).
+
+- **Finds the camera by itself.** The camera broadcasts a small JSON beacon to UDP port 47800 every second; cameras on the same Wi-Fi show up in the list. Networks that block broadcasts can add the camera by IP.
+- **Drive it.** A circular jog pad, live pan and tilt dials, a speed slider, centre, and eight named presets (tap to recall, hold to save).
+- **Safe by default.** STOP is always on screen. The app never arms on its own, never resends a command after a timeout, and sends STOP when it goes to the background.
+- **Your token stays on the phone.** Enter the firmware's API token once per camera. The beacon carries no secrets.
+
+The screenshots come from the Android emulator driving the firmware's own controller code through a host simulator.
+
 
 ## Key specs
 
@@ -161,7 +183,7 @@ The ESP32's USB end faces the inside wall about 1.5 mm away, so no plug fits in 
 
 ## Wiring
 
-The pin map matches the CAMX Pro firmware ([camx-pro firmware/README.md](https://github.com/worxbend/camx-pro/blob/main/firmware/README.md), four-phase half-step).
+The pin map is the one in [`firmware/include/board.hpp`](firmware/include/board.hpp) (same as CAMX Pro, four-phase half-step).
 
 | From | To |
 |---|---|
@@ -192,14 +214,29 @@ cad/.venv/bin/python -m cad.camx_mini.cable   # recomputes cad/cable_paths.json 
 
 Exports are reproducible: the same source gives byte-identical STEP and STL files. Commit `exports/` with every geometry change, or CI fails.
 
+## Build the firmware and the app
+
+```sh
+# firmware (details: firmware/README.md)
+python -m pip install -r firmware/requirements.txt
+python3 tools/contracts/firmware.py --check   # CAD ratios and travel match the firmware
+python3 firmware/tools/test_native.py         # host tests with sanitizers
+pio run -d firmware -e esp32dev               # needs firmware/include/credentials.h
+
+# Android app (JDK 17+, Android SDK)
+cd android && ./gradlew :shared:allTests :androidApp:assembleDebug
+```
+
+After a change to the pan gear or travel in `cad/parameters.json`, run `python3 tools/contracts/firmware.py` and commit the regenerated `firmware/include/camx/mechanics.hpp`.
+
 ## CI and releases
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | lints workflows, exports the CAD, fails if `exports/` is stale, runs the geometry tests, renders, uploads everything as an artifact |
-| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips, the GLB model, and `SHA256SUMS` |
+| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | four jobs: lints workflows; CAD (export, stale-export check, geometry tests, renders); firmware (CAD contract, sanitizer tests, ESP32 builds); Android (shared tests, APK, lint). Uploads the CAD and the APK as artifacts |
+| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips, the GLB model, the Android APK, and `SHA256SUMS` |
 | [`pages.yml`](.github/workflows/pages.yml) | after CI passes on `main` | deploys the [3D viewer](https://worxbend.github.io/camx/) (`site/`) with the GLB model CI just built |
-| [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the pinned Python toolchain and the SHA-pinned actions |
+| [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the CAD and firmware Python toolchains, the Android Gradle dependencies and the SHA-pinned actions |
 
 To cut a release, tag the next free version (v0.1.0 to v0.5.1 belong to the original CAMX; CAMX Mini starts at v0.6.0):
 
@@ -210,6 +247,10 @@ git push origin v0.6.1
 
 Layout:
 
+- `firmware/`: ESP32 firmware (PlatformIO). `include/camx/` is portable C++ with host tests; `src/main.cpp` is the ESP32 adapter.
+- `tools/contracts/firmware.py`: generates the firmware's mechanics header from the CAD.
+- `android/`: the remote app. `shared/` holds discovery, the HTTP client and the session rules; `androidApp/` holds the Compose UI.
+- `site/`: the 3D viewer page.
 - `cad/parameters.json`: every dimension and fit.
 - `cad/cable_paths.json`: computed camera cable paths, one per usable tilt.
 - `cad/camx_mini/`
@@ -250,6 +291,10 @@ Layout:
   - the camera is a 52 x 55 x 55 mm box with R7 front-view corners
   - the right-angle plug head is assumed 12.5 x 8 x 18 mm with a rear-centre receptacle
   - board mounting holes are not modelled; boards sit in ribs or on foam tape
+
+**Firmware and app, verified.** Firmware: 8 host test suites under AddressSanitizer and UBSan, including the discovery beacon wire format, plus ESP32 builds with and without Wi-Fi. App: 58 tests, including raw HTTP requests checked against the firmware's header rules. On the Android emulator the app received the exact beacon bytes over its UDP socket, connected, referenced, armed and jogged the firmware's controller code through a host simulator, braked on release, and latched STOP when sent to the background.
+
+**Firmware and app, not verified.** Nothing has run on a real ESP32 or phone: step timing with Wi-Fi traffic, broadcast reception on real routers (client isolation drops it; use add by IP), motor directions and limits, and the app's look on physical screens and with TalkBack. Release APKs are debug-signed, so a newer release may need an uninstall before it installs.
 
 **Not modelled.** Wires (only passages and keep-outs exist), the cable shape at tilts between the 10 deg steps, connectors beyond their keep-outs, rubber feet, foam tape and board component detail.
 

@@ -30,6 +30,10 @@ jobs:
         with:
           name: camx-mini-cad
           path: built
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: camx-remote-apk
+          path: built/android
       - name: Package release assets
         env:
           TAG: ${{ github.ref_name }}
@@ -41,8 +45,9 @@ jobs:
           (cd built/exports && zip -q -r "../../$out/camx-mini-$TAG-step.zip" step camx-mini-assembly.step validation.json)
           (cd built/docs/images && zip -q -r "../../../$out/camx-mini-$TAG-renders.zip" .)
           cp built/site/model.glb "$out/camx-mini-$TAG.glb"
+          cp built/android/camx-remote.apk "$out/camx-remote-$TAG.apk"
           git archive --format=zip --prefix="camx-mini-$TAG/" -o "$out/camx-mini-$TAG-source.zip" HEAD
-          (cd "$out" && sha256sum ./*.zip ./*.glb > SHA256SUMS)
+          (cd "$out" && sha256sum ./*.zip ./*.glb ./*.apk > SHA256SUMS)
           ls -l "$out"
       - name: Create release
         env:
@@ -50,5 +55,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release/*.zip release/*.glb release/SHA256SUMS \
+          gh release create "$TAG" release/*.zip release/*.glb release/*.apk release/SHA256SUMS \
             --verify-tag --title "CAMX Mini $TAG" --generate-notes

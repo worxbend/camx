@@ -7,6 +7,20 @@ updates:
     groups:
       cad-toolchain:
         patterns: ['*']
+  - package-ecosystem: pip
+    directory: /firmware
+    schedule:
+      interval: weekly
+    groups:
+      firmware-toolchain:
+        patterns: ['*']
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    groups:
+      android:
+        patterns: ['*']
   - package-ecosystem: github-actions
     directory: /
     schedule:
