@@ -14,6 +14,8 @@ Every part prints on a Bambu Lab A1 mini.
 
 <img src="docs/images/hero.png" alt="CAMX Mini hero render" width="640">
 
+**[Open the live 3D viewer](https://worxbend.github.io/camx/)**: orbit it, drive pan and tilt, X-ray the base.
+
 **92 × 92 × 134.7 mm** · **9 printed parts** · **4:1 pan, ±170°** · **direct tilt** · **no visible screws**
 
 </div>
@@ -182,6 +184,7 @@ uv pip install --python cad/.venv/bin/python -r requirements.txt
 cad/.venv/bin/python -m cad.export   # exports/step, exports/stl, assembly STEP, validation.json
 cad/.venv/bin/python -m cad.render   # docs/images/*.png
 cad/.venv/bin/python -m pytest -q    # geometry tests
+cad/.venv/bin/python -m cad.web      # site/model.glb for the 3D viewer (serve site/ to preview)
 
 # only after a geometry change that moves the camera, plug, turret top or bore:
 cad/.venv/bin/python -m cad.camx_mini.cable   # recomputes cad/cable_paths.json (about 30 min)
@@ -194,7 +197,8 @@ Exports are reproducible: the same source gives byte-identical STEP and STL file
 | Workflow | Runs on | Does |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | lints workflows, exports the CAD, fails if `exports/` is stale, runs the geometry tests, renders, uploads everything as an artifact |
-| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips plus `SHA256SUMS` |
+| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips, the GLB model, and `SHA256SUMS` |
+| [`pages.yml`](.github/workflows/pages.yml) | after CI passes on `main` | deploys the [3D viewer](https://worxbend.github.io/camx/) (`site/`) with the GLB model CI just built |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the pinned Python toolchain and the SHA-pinned actions |
 
 To cut a release:

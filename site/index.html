@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CAMX Mini · compact pan/tilt webcam head</title>
+  <meta name="description" content="CAMX Mini: a palm-sized, 3D-printable pan/tilt head for a webcam. Two 28BYJ-48 steppers, two ULN2003 drivers and an ESP32 in a Ø92 mm base.">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <header class="top">
+    <span class="brand">CAMX <b>Mini</b></span>
+    <nav>
+      <a href="https://github.com/worxbend/camx#readme">Docs</a>
+      <a href="https://github.com/worxbend/camx/releases/latest">Download</a>
+      <a href="https://github.com/worxbend/camx">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Pan. Tilt. <span>Palm-sized.</span></h1>
+      <p class="lede">A 3D-printable motion head for your webcam. Two steppers, two drivers and an ESP32, all inside a Ø92&nbsp;mm base.</p>
+    </section>
+
+    <section class="stage" aria-label="Interactive 3D model">
+      <div id="viewer" role="img" aria-label="CAMX Mini 3D model. Drag to orbit, scroll or pinch to zoom."></div>
+      <p id="status" class="status" aria-live="polite">Loading model…</p>
+
+      <form class="controls" id="controls" onsubmit="return false">
+        <label>
+          <span>Pan <output id="panOut">0°</output></span>
+          <input id="pan" type="range" min="-170" max="170" step="1" value="0">
+        </label>
+        <label>
+          <span>Tilt <output id="tiltOut">0°</output></span>
+          <input id="tilt" type="range" min="-30" max="50" step="1" value="0">
+        </label>
+        <div class="buttons">
+          <button type="button" id="demo" aria-pressed="false">Sweep</button>
+          <button type="button" id="xray" aria-pressed="false">X-ray</button>
+          <button type="button" id="reset">Reset</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="specs" aria-label="Key specifications">
+      <div><b>92 × 92</b><span>mm footprint</span></div>
+      <div><b>134.7</b><span>mm tall</span></div>
+      <div><b>4 : 1</b><span>pan, ±170°</span></div>
+      <div><b>Direct</b><span>tilt, −30° to +50°</span></div>
+      <div><b>9</b><span>printed parts</span></div>
+    </section>
+
+    <section class="cards">
+      <article>
+        <h2>One line, nothing bolted on</h2>
+        <p>A 0.6&nbsp;mm shadow gap is the only seam between base and turret. Every screw hides under the base or the champagne pod cap.</p>
+      </article>
+      <article>
+        <h2>Everything inside</h2>
+        <p>Pan motor, both ULN2003 drivers, the ESP32 and a flush USB-C port share the base. Turn on X-ray to see how they pack.</p>
+      </article>
+      <article>
+        <h2>Checked in CAD</h2>
+        <p>50 automated checks sweep every pan and tilt pose for collisions, gear mesh and a clear cable bore. Physical tests are still to come.</p>
+      </article>
+    </section>
+  </main>
+
+  <footer>
+    <p>CAMX Mini is a CAD prototype: printed and powered tests are pending. Built with build123d and three.js.</p>
+  </footer>
+</body>
+</html>

@@ -40,8 +40,9 @@ jobs:
           (cd built/exports/stl && zip -q -r "../../../$out/camx-mini-$TAG-stl.zip" .)
           (cd built/exports && zip -q -r "../../$out/camx-mini-$TAG-step.zip" step camx-mini-assembly.step validation.json)
           (cd built/docs/images && zip -q -r "../../../$out/camx-mini-$TAG-renders.zip" .)
+          cp built/site/model.glb "$out/camx-mini-$TAG.glb"
           git archive --format=zip --prefix="camx-mini-$TAG/" -o "$out/camx-mini-$TAG-source.zip" HEAD
-          (cd "$out" && sha256sum ./*.zip > SHA256SUMS)
+          (cd "$out" && sha256sum ./*.zip ./*.glb > SHA256SUMS)
           ls -l "$out"
       - name: Create release
         env:
@@ -49,5 +50,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release/*.zip release/SHA256SUMS \
+          gh release create "$TAG" release/*.zip release/*.glb release/SHA256SUMS \
             --verify-tag --title "CAMX Mini $TAG" --generate-notes

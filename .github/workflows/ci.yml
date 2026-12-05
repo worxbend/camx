@@ -51,6 +51,7 @@ jobs:
       - name: Committed exports match the source
         run: |
           if ! git diff --exit-code --stat -- exports; then
+            git diff -- exports/validation.json
             echo "::error::exports/ is stale. Run 'python -m cad.export' and commit the result."
             exit 1
           fi
@@ -58,11 +59,14 @@ jobs:
         run: python -m pytest -q
       - name: Render images
         run: python -m cad.render
+      - name: Build 3D model for the site
+        run: python -m cad.web
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: camx-mini-cad
           path: |
             exports/
             docs/images/
+            site/
           if-no-files-found: error
           retention-days: 30
