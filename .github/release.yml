@@ -1,0 +1,11 @@
+# Categories for auto-generated GitHub release notes.
+changelog:
+  categories:
+    - title: Hardware and CAD
+      labels: [cad, hardware]
+    - title: Docs
+      labels: [documentation]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Other changes
+      labels: ['*']
