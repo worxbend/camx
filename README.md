@@ -1,18 +1,64 @@
+<div align="center">
+
 # CAMX Mini
 
-A compact pan/tilt head for an intact Anker PowerConf C200 webcam. It holds two 28BYJ-48 steppers, two ULN2003 drivers, one ESP32 DevKitC and a flush USB-C power input. It is 92 mm across and 134.7 mm tall. Every part prints on a Bambu Lab A1 mini.
+**A pan/tilt head for your webcam that fits in the palm of your hand.**
 
-![CAMX Mini hero render](docs/images/hero.png)
+Two 28BYJ-48 steppers, two ULN2003 drivers and an ESP32, all inside a Ø92 mm base.
+Every part prints on a Bambu Lab A1 mini.
 
-Design language: one round, monolithic off-white form. A crisp 0.6 mm shadow gap is the only line between the fixed base and the rotating turret. A 1.2 mm chamfer at the bottom edge lets the base float over its graphite bottom plate. The round tilt-motor pod carries the one accent: a champagne "camera island" cap with concentric rings. No screw shows from outside.
+[![CI](https://github.com/worxbend/camx/actions/workflows/ci.yml/badge.svg)](https://github.com/worxbend/camx/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/worxbend/camx?include_prereleases&label=release)](https://github.com/worxbend/camx/releases)
+![CAD](https://img.shields.io/badge/CAD-build123d%200.13-4b5563)
+![Printer](https://img.shields.io/badge/prints%20on-A1%20mini-4b5563)
+
+<img src="docs/images/hero.png" alt="CAMX Mini hero render" width="640">
+
+**92 × 92 × 134.7 mm** · **9 printed parts** · **4:1 pan, ±170°** · **direct tilt** · **no visible screws**
+
+</div>
+
+> [!NOTE]
+> **Status: CAD prototype.** The geometry passes 50 automated checks, but nothing has been printed or powered yet.
+> Read [Verified vs not verified](#verified-vs-not-verified) before you print.
+
+## Why it looks like this
+
+Inspired by Apple, Honor and Xiaomi hardware: one round off-white form, nothing bolted on.
+
+- **One line.** A crisp 0.6 mm shadow gap is the only seam between the fixed base and the rotating turret.
+- **Floating base.** A 1.2 mm chamfer at the bottom edge lifts the base visually off its graphite bottom plate.
+- **One accent.** The round tilt-motor pod carries a champagne "camera island" cap with concentric rings.
+- **Nothing exposed.** All screws sit under the base or under the pod cap. The USB-C power port sits flush in the rear wall.
 
 | Front | Side | Rear, from below |
-|---|---|---|
+|:---:|:---:|:---:|
 | ![front](docs/images/front.png) | ![side](docs/images/side.png) | ![rear](docs/images/rear.png) |
 
 | Exploded | Section (y = 0) |
-|---|---|
+|:---:|:---:|
 | ![exploded](docs/images/exploded.png) | ![section](docs/images/section.png) |
+
+## Mini vs Pro
+
+CAMX Mini packs the same electronics as [CAMX Pro](https://github.com/worxbend/camx-pro) into a much smaller body.
+
+| | CAMX Pro | CAMX Mini |
+|---|---|---|
+| Base footprint | 160 × 160 mm | Ø92 mm (about 4× less desk area) |
+| Printed parts | 47 | 9 |
+| Pan drive | 4:1 planetary | 4:1 internal ring gear |
+| Tilt drive | 2:1 hidden belt | direct drive |
+| Electronics | 2× 28BYJ-48, 2× ULN2003, ESP32 | same |
+| Firmware pin map | GPIO16-19 pan, 21-23/25 tilt | same |
+
+## Quick start
+
+1. **Download** the latest [release](https://github.com/worxbend/camx/releases): STL and STEP files, renders and checksums. Or use `exports/` in this repo.
+2. **Print** the 9 parts in PLA with the orientations in the [bill of materials](#bill-of-materials).
+3. **Buy** the parts in the [purchased list](#purchased), including a right-angle USB-C cable for the camera.
+4. **Assemble** in the [assembly order](#assembly-order) and wire per the [wiring table](#wiring).
+5. **Flash** the [CAMX Pro firmware](https://github.com/worxbend/camx-pro/blob/main/firmware/README.md). Pins match, but its tilt math assumes the Pro's 2:1 belt: adjust it for direct drive (1:1) and limit tilt to -30..+50°.
 
 ## Key specs
 
@@ -139,6 +185,23 @@ cad/.venv/bin/python -m pytest -q    # geometry tests
 
 # only after a geometry change that moves the camera, plug, turret top or bore:
 cad/.venv/bin/python -m cad.camx_mini.cable   # recomputes cad/cable_paths.json (about 30 min)
+```
+
+Exports are reproducible: the same source gives byte-identical STEP and STL files. Commit `exports/` with every geometry change, or CI fails.
+
+## CI and releases
+
+| Workflow | Runs on | Does |
+|---|---|---|
+| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | lints workflows, exports the CAD, fails if `exports/` is stale, runs the geometry tests, renders, uploads everything as an artifact |
+| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips plus `SHA256SUMS` |
+| [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the pinned Python toolchain and the SHA-pinned actions |
+
+To cut a release:
+
+```sh
+git tag -a v0.1.0 -m "CAMX Mini v0.1.0"
+git push origin v0.1.0
 ```
 
 Layout:
