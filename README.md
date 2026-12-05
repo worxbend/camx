@@ -201,11 +201,11 @@ Exports are reproducible: the same source gives byte-identical STEP and STL file
 | [`pages.yml`](.github/workflows/pages.yml) | after CI passes on `main` | deploys the [3D viewer](https://worxbend.github.io/camx/) (`site/`) with the GLB model CI just built |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the pinned Python toolchain and the SHA-pinned actions |
 
-To cut a release:
+To cut a release, tag the next free version (v0.1.0 to v0.5.1 belong to the original CAMX; CAMX Mini starts at v0.6.0):
 
 ```sh
-git tag -a v0.1.0 -m "CAMX Mini v0.1.0"
-git push origin v0.1.0
+git tag -a v0.6.1 -m "CAMX Mini v0.6.1"
+git push origin v0.6.1
 ```
 
 Layout:
