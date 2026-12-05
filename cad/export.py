@@ -19,6 +19,17 @@ STL_TOL = (0.03, 0.15)
 STEP_STAMP = "2000-01-01T00:00:00"
 
 
+def rounded(value, digits=3):
+    """Round floats so platform-level float noise does not change the committed report."""
+    if isinstance(value, float):
+        return round(value, digits)
+    if isinstance(value, dict):
+        return {k: rounded(v, digits) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [rounded(v, digits) for v in value]
+    return value
+
+
 def write_step(shape, path):
     """Export STEP with a fixed header timestamp so unchanged geometry gives identical files."""
     export_step(shape, path)
@@ -93,7 +104,7 @@ def main():
                             key=lambda r: -r[1])[:12],
         },
     }
-    (OUT / "validation.json").write_text(json.dumps(validation, indent=2))
+    (OUT / "validation.json").write_text(json.dumps(rounded(validation), indent=2))
     env = validation["envelope_at_rest"]
     print(f"envelope {env['width_x']:.1f} x {env['depth_y']:.1f} x {env['height']:.1f} mm, "
           f"failing interference pairs: {len(over)}")
