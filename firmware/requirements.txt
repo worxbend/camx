@@ -1,0 +1,3 @@
+# Firmware build toolchain (PlatformIO pins the ESP32 platform itself in firmware/platformio.ini).
+platformio==6.2.0
+intelhex==2.3.0

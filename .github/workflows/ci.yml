@@ -28,6 +28,34 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint" -color
 
+  firmware:
+    name: Build and test firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: firmware/requirements.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini', 'firmware/requirements.txt') }}
+      - name: Install PlatformIO
+        run: python -m pip install -r firmware/requirements.txt
+      - name: CAD/firmware mechanical contract
+        run: python tools/contracts/firmware.py --check
+      - name: Native tests with sanitizers
+        run: python firmware/tools/test_native.py
+      - name: Build public firmware
+        run: pio run -d firmware -e public
+      - name: Build Wi-Fi and stop-switch variant
+        run: python firmware/tools/check_variants.py
+
   cad:
     name: Build and verify CAD
     runs-on: ubuntu-24.04

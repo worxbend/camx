@@ -88,7 +88,7 @@
       5
     ],
     "driver_tape": 1.0,
-        "driver_jst_zone": [
+    "driver_jst_zone": [
       15,
       8,
       6
@@ -235,5 +235,11 @@
     "graphite": "#3b3d42",
     "accent": "#e3cba8",
     "camera": "#1d1e21"
+  },
+  "motion": {
+    "pan_speed": 4,
+    "tilt_speed": 4,
+    "acceleration": 8,
+    "maximum_step_rate": 800
   }
 }
