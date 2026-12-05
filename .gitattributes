@@ -2,3 +2,5 @@ exports/** linguist-generated=true
 exports/**/*.step -diff
 exports/**/*.stl -diff
 cad/cable_paths.json linguist-generated=true
+*.bat text eol=crlf
+gradlew text eol=lf
