@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The camera is a local device that only speaks plain HTTP on the LAN. Android cannot
+     scope cleartext to private IP ranges, so it is allowed for this app; the app only
+     connects to hosts found by discovery or typed in by the user. -->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration" />
+</network-security-config>
