@@ -3,6 +3,7 @@
 Run from the repository root:  cad/.venv/bin/python -m cad.export
 """
 import json
+import re
 from pathlib import Path
 
 from build123d import Compound, export_step
@@ -15,6 +16,14 @@ from cad.camx_mini.layout import RATIO
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "exports"
 STL_TOL = (0.03, 0.15)
+STEP_STAMP = "2000-01-01T00:00:00"
+
+
+def write_step(shape, path):
+    """Export STEP with a fixed header timestamp so unchanged geometry gives identical files."""
+    export_step(shape, path)
+    text = path.read_text()
+    path.write_text(re.sub(r"(FILE_NAME\('[^']*',)'[^']*'", rf"\1'{STEP_STAMP}'", text, count=1))
 
 
 def export_parts():
@@ -24,7 +33,7 @@ def export_parts():
     report = checks.printed_report()
     for name in PRINTED:
         shape = print_oriented(name)
-        export_step(shape, OUT / "step" / f"{name}.step")
+        write_step(shape, OUT / "step" / f"{name}.step")
         mesh = to_trimesh(shape, *STL_TOL)
         mesh.export(OUT / "stl" / f"{name}.stl")
         report[name].update(stl_watertight=bool(mesh.is_watertight),
@@ -42,7 +51,7 @@ def export_assembly():
             continue
         shape.label = name
         children.append(shape)
-    export_step(Compound(children=children, label="camx-mini"), OUT / "camx-mini-assembly.step")
+    write_step(Compound(children=children, label="camx-mini"), OUT / "camx-mini-assembly.step")
 
 
 def main():
