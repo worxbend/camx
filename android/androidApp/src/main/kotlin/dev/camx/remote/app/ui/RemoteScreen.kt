@@ -194,9 +194,15 @@ private fun canJog(ui: SessionState) =
     ui.link == Link.Online && ui.owned && ui.device?.let { it.armed && !it.stopped } == true
 
 private fun jogHint(ui: SessionState): String {
-    val d = ui.device ?: return "Connecting…"
+    val d = ui.device ?: return when (ui.link) {
+        Link.Unauthorized -> "Enter the API token to connect"
+        Link.Offline -> "Camera offline"
+        else -> "Connecting…"
+    }
     return when {
         ui.link != Link.Online -> "Camera offline"
+        d.stopped && d.fault == "timing_fault" ->
+            "Timing fault: position lost.\nDisarm, turn the head to a known pose,\nthen set the reference."
         d.stopped -> "STOP latched.\nDisarm, then set the reference."
         !d.referenced -> "Set the reference to begin"
         !d.armed -> "Arm the motors to move"
@@ -279,12 +285,12 @@ private fun ControlsCard(
                 modifier = Modifier.weight(1f).heightIn(min = 52.dp),
             ) { Text("Center", maxLines = 1, softWrap = false) }
         }
-        SpeedSlider(d?.motion?.speed ?: 1.0, enabled = online, onSpeed = onSpeed)
+        SpeedSlider(d?.motion?.speed ?: 1.0, d?.pan?.speed ?: 0.0, d?.tilt?.speed ?: 0.0, enabled = online, onSpeed = onSpeed)
     }
 }
 
 @Composable
-private fun SpeedSlider(deviceSpeed: Double, enabled: Boolean, onSpeed: (Double) -> Unit) {
+private fun SpeedSlider(deviceSpeed: Double, panMax: Double, tiltMax: Double, enabled: Boolean, onSpeed: (Double) -> Unit) {
     var dragging by remember { mutableStateOf(false) }
     var value by remember { mutableFloatStateOf(deviceSpeed.toFloat()) }
     LaunchedEffect(deviceSpeed) { if (!dragging) value = deviceSpeed.toFloat() }
@@ -293,6 +299,13 @@ private fun SpeedSlider(deviceSpeed: Double, enabled: Boolean, onSpeed: (Double)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Speed", style = MaterialTheme.typography.titleSmall)
             Text("$percent %", style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.primary)
+        }
+        if (panMax > 0 && tiltMax > 0) {
+            Text(
+                "Full pad: pan ${degPerSecond(panMax * value)} · tilt ${degPerSecond(tiltMax * value)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         Slider(
             value = value,
@@ -311,6 +324,8 @@ private fun SpeedSlider(deviceSpeed: Double, enabled: Boolean, onSpeed: (Double)
         )
     }
 }
+
+private fun degPerSecond(value: Double) = "${(value * 10).roundToInt() / 10.0}°/s"
 
 @Composable
 private fun StopBar(onStop: () -> Unit) {

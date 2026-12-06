@@ -121,6 +121,65 @@ class SessionTest {
     }
 
     @Test
+    fun moderateSpeedChangesDuringAJogDoNotBrake() = runTest {
+        val camera = FakeCamera()
+        val session = armed(camera)
+        session.setJog(JogVector(0.8, 0.0))
+        advanceTimeBy(500)
+        session.setJog(JogVector(0.55, 0.0)) // the finger slides inward a little
+        advanceTimeBy(1_000)
+        val jogs = camera.commands("jog")
+        assertTrue(jogs.isNotEmpty() && jogs.all { it["pan"]!!.jsonPrimitive.content == "0.8" }, "no brake, no restart: $jogs")
+    }
+
+    @Test
+    fun firstJogWaitsForTheFingerToSettle() = runTest {
+        val camera = FakeCamera()
+        val session = armed(camera)
+        session.setJog(JogVector(0.2, 0.0)) // the finger is still sliding out
+        advanceTimeBy(80)
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(80)
+        session.setJog(JogVector(0.9, 0.0))
+        advanceTimeBy(300)
+        assertEquals("0.9", camera.commands("jog").first()["pan"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun aSlowLinkStillRenewsTheJogWellInsideTheLease() = runTest {
+        val camera = FakeCamera().apply { latencyMs = 150 }
+        val session = armed(camera)
+        val times = mutableListOf<Long>()
+        session.setJog(JogVector(0.5, 0.0))
+        repeat(60) {
+            val before = camera.commands("jog").size
+            advanceTimeBy(25)
+            if (camera.commands("jog").size > before) times += testScheduler.currentTime
+        }
+        val gaps = times.zipWithNext { a, b -> b - a }
+        assertTrue(gaps.isNotEmpty() && gaps.all { it <= 300 }, "gaps: $gaps")
+    }
+
+    @Test
+    fun lapsedJogLeaseResumesAfterTheBrakeWithoutANotice() = runTest {
+        val camera = FakeCamera()
+        val session = armed(camera)
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(200)
+        // A late renewal: the 500 ms lease ran out, the camera is braking and calls the renewal a new jog.
+        camera.expireJogLease()
+        camera.scripted += Reply.State(409, camera.state("busy"))
+        advanceTimeBy(300)
+        assertEquals(null, session.state.value.notice, "a lapsed lease is not the user's error")
+        camera.moving = false // brake finished
+        val before = camera.commands("jog").size
+        advanceTimeBy(1_000)
+        val resumed = camera.commands("jog").drop(before)
+        assertTrue(resumed.isNotEmpty() && resumed.all { it["pan"]!!.jsonPrimitive.content == "0.5" }, "jogs: $resumed")
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
     fun timedOutMutationIsNotRetriedAndStateIsReadInstead() = runTest {
         val camera = FakeCamera()
         val session = session(camera)

@@ -37,14 +37,16 @@ data class SessionTiming(
     val tickMs: Long = 50,
     val pollMs: Long = 700,
     val heartbeatMs: Long = 1_000,
-    /** Lease is 500 ms on the device; renew at half of it. */
-    val jogRenewMs: Long = 250,
-    /** A new drag must hold a vector this long before it is sent, so a flick lands on its final value. */
+    /** Lease is 500 ms on the device; renew this long after the previous jog was sent, not answered. */
+    val jogRenewMs: Long = 200,
+    /** A new drag must hold a vector this long before it is sent, so a flick lands on its final value... */
     val jogSettleMs: Long = 120,
+    /** ...but a finger that keeps sliding starts the jog after this long anyway. */
+    val jogSettleMaxMs: Long = 400,
     /** While waiting for braking to end before a new jog, poll this often. */
     val idlePollMs: Long = 150,
     /** The firmware rejects a changed vector while jogging; re-aim (brake, wait, send) past this change. */
-    val reaimThreshold: Double = 0.2,
+    val reaimThreshold: Double = 0.5,
 )
 
 /**
@@ -81,6 +83,7 @@ class CamxSession(
     private var activeJog = JogVector.Zero
     private var desiredJog = JogVector.Zero
     private var desiredSince = NEVER
+    private var engagedAt = NEVER
     private var jogBlocked = false
     private var stopGeneration = 0
     private var pendingOp: String? = null
@@ -116,7 +119,8 @@ class CamxSession(
     fun setJog(vector: JogVector) {
         if (vector == desiredJog) return
         if (vector.isZero) jogBlocked = false
-        if (desiredJog.isZero && !vector.isZero) desiredSince = now()
+        if (desiredJog.isZero && !vector.isZero) engagedAt = now()
+        if (activeJog.isZero && !vector.isZero) desiredSince = now() // not moving yet: wait for the final value
         desiredJog = vector
     }
 
@@ -194,7 +198,7 @@ class CamxSession(
             !activeJog.isZero ->
                 if (desired.distanceTo(activeJog) < timing.reaimThreshold) JogAction.None
                 else JogAction.Send(JogVector.Zero) // brake first; the new vector follows at rest
-            t - desiredSince < timing.jogSettleMs -> JogAction.None
+            t - desiredSince < timing.jogSettleMs && t - engagedAt < timing.jogSettleMaxMs -> JogAction.None
             device.moving || device.jogging -> JogAction.WaitIdle
             else -> JogAction.Send(desired)
         }
@@ -228,12 +232,15 @@ class CamxSession(
         }
         val generation = stopGeneration
         lastSentSeq = seq
+        val sentAt = now()
         val reply = transport.command(command.encode(base.epoch, seq))
+        var lapsed = false
         val accepted = when (reply) {
             is Reply.State -> {
                 lastMutationAt = now()
+                lapsed = command is Command.Jog && isLapsedRenewal(command.vector, reply)
                 adopt(reply.state, command, generation, reply.accepted)
-                if (!reply.accepted && command !is Command.Heartbeat) notify(friendlyResult(reply.state.result))
+                if (!reply.accepted && command !is Command.Heartbeat && !lapsed) notify(friendlyResult(reply.state.result))
                 reply.accepted
             }
             Reply.Unauthorized -> {
@@ -248,15 +255,24 @@ class CamxSession(
                 false
             }
         }
-        if (command is Command.Jog) afterJog(command.vector, accepted)
+        if (command is Command.Jog) afterJog(command.vector, accepted, lapsed, sentAt)
         publish()
         return accepted
     }
 
-    private fun afterJog(vector: JogVector, accepted: Boolean) {
+    /**
+     * A renewal of the running jog that came back "busy": it arrived after the 500 ms lease, so the
+     * camera is braking and saw a new jog. That is the network's fault, not the user's.
+     */
+    private fun isLapsedRenewal(vector: JogVector, reply: Reply.State) =
+        !reply.accepted && reply.state.result == "busy" && !vector.isZero && vector == activeJog
+
+    private fun afterJog(vector: JogVector, accepted: Boolean, lapsed: Boolean, sentAt: Long) {
         if (accepted) {
             activeJog = vector
-            lastJogAt = now()
+            lastJogAt = sentAt // the device's lease runs from when it received this jog
+        } else if (lapsed) {
+            activeJog = JogVector.Zero // the finger is still down: jogAction waits for rest, then resends
         } else {
             activeJog = JogVector.Zero
             if (!vector.isZero) jogBlocked = true // wait for the finger to lift before trying again

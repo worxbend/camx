@@ -40,6 +40,8 @@ data class Axis(
     val target: Double = degrees,
     val minimum: Double,
     val maximum: Double,
+    /** Stored top speed in deg/s; jog and moves run at this times the motion scale. */
+    val speed: Double = 0.0,
 )
 
 @Serializable

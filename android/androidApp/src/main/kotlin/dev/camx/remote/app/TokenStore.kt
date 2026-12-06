@@ -19,5 +19,9 @@ class TokenStore(private val context: Context) {
         context.tokens.edit { it[key(deviceKey)] = token }
     }
 
+    suspend fun remove(deviceKey: String) {
+        context.tokens.edit { it.remove(key(deviceKey)) }
+    }
+
     private fun key(deviceKey: String) = stringPreferencesKey("token:$deviceKey")
 }

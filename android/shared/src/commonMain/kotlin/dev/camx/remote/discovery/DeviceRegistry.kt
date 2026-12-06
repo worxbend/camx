@@ -39,6 +39,10 @@ class DeviceRegistry(private val expiryMs: Long = BEACON_EXPIRY_MS) {
         return device
     }
 
+    fun removeManual(key: String) {
+        if (manual.remove(key) != null) publish()
+    }
+
     fun expire(nowMs: Long) {
         if (seen.values.removeAll { nowMs - (it.lastSeenMs ?: nowMs) >= expiryMs }) publish()
     }

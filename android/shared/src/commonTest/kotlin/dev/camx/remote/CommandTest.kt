@@ -64,6 +64,14 @@ class CommandTest {
     }
 
     @Test
+    fun jogShapingLocksToAnAxisWhenTheDragIsNearlyStraight() {
+        assertEquals(0.0, shapeJog(0.9, 0.2).tilt, "a little vertical drift on a pan drag is ignored")
+        assertEquals(0.0, shapeJog(-0.15, 0.8).pan, "a little horizontal drift on a tilt drag is ignored")
+        val diagonal = shapeJog(0.6, 0.6)
+        assertTrue(diagonal.pan > 0 && diagonal.tilt > 0, "a deliberate diagonal keeps both axes")
+    }
+
+    @Test
     fun parsesTheFirmwareStateBody() {
         val body = """{"firmware":"camx-mini-1.1.0","api":1,"api_minor":1,"result":"ok","epoch":4021,"seq":7,
             "armed":true,"referenced":true,"stopped":false,"moving":false,"jogging":false,"queued":false,

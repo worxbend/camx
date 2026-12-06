@@ -65,6 +65,12 @@ class FakeCamera(
         }
     }
 
+    /** The 500 ms jog lease ran out: the camera brakes and forgets the jog vector. */
+    fun expireJogLease() {
+        jog = 0.0 to 0.0
+        moving = true
+    }
+
     private fun rotate() {
         epoch++
         seq = 0

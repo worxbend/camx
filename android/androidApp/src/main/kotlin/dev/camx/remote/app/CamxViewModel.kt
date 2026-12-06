@@ -36,6 +36,7 @@ class CamxViewModel(app: Application) : AndroidViewModel(app) {
     private val registry = DeviceRegistry()
     val devices = registry.devices
     private val tokens = TokenStore(app)
+    private val saved = SavedCameras(app)
     private val http = camxHttpClient()
     private var discovery: Job? = null
 
@@ -61,6 +62,9 @@ class CamxViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
+        viewModelScope.launch {
+            saved.all().forEach { (host, port) -> registry.addManual(host, port) }
+        }
     }
 
     fun startDiscovery() {
@@ -92,7 +96,18 @@ class CamxViewModel(app: Application) : AndroidViewModel(app) {
     fun addManual(input: String): Boolean {
         val (host, port) = parseManualAddress(input) ?: return false
         connect(registry.addManual(host, port))
+        viewModelScope.launch { saved.add(host, port) }
         return true
+    }
+
+    /** Removes a camera added by IP from the list, with its stored token. */
+    fun forget(device: FoundDevice) {
+        if (!device.isManual) return
+        registry.removeManual(device.key)
+        viewModelScope.launch {
+            saved.remove(device.host, device.port)
+            tokens.remove(device.key)
+        }
     }
 
     fun connect(device: FoundDevice) {

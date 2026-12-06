@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -91,7 +92,12 @@ fun DiscoverScreen(vm: CamxViewModel) {
             }
             item { SearchingHeader(count = devices.count { !it.isManual }) }
             items(devices, key = { it.key }) { device ->
-                DeviceCard(device, now, onClick = { vm.connect(device) }, modifier = Modifier.animateItem())
+                DeviceCard(
+                    device, now,
+                    onClick = { vm.connect(device) },
+                    onForget = { vm.forget(device) },
+                    modifier = Modifier.animateItem(),
+                )
             }
             vm.discoveryError?.let { error ->
                 item {
@@ -141,11 +147,16 @@ private fun SearchingHeader(count: Int) {
 }
 
 @Composable
-private fun DeviceCard(device: FoundDevice, now: Long, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun DeviceCard(
+    device: FoundDevice,
+    now: Long,
+    onClick: () -> Unit,
+    onForget: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val age = device.lastSeenMs?.let { now - it }
     val (freshness, tone) = when {
-        age == null -> "Added by IP" to Tone.Neutral
-        age < 2_500 -> "Live" to Tone.Good
+        age == null || age < 2_500 -> "Live" to Tone.Good
         else -> "Signal fading" to Tone.Warn
     }
     Surface(
@@ -163,11 +174,18 @@ private fun DeviceCard(device: FoundDevice, now: Long, onClick: () -> Unit, modi
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(device.name, style = MaterialTheme.typography.titleMedium)
-                val detail = listOf(device.host + if (device.port != 80) ":${device.port}" else "", device.firmware)
+                val origin = if (device.isManual) "saved, added by IP" else device.firmware
+                val detail = listOf(device.host + if (device.port != 80) ":${device.port}" else "", origin)
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            StatusPill(freshness, tone, Modifier.semantics { contentDescription = freshness })
+            if (device.isManual) {
+                TextButton(onClick = onForget, modifier = Modifier.semantics { contentDescription = "Forget ${device.name}" }) {
+                    Text("Forget")
+                }
+            } else {
+                StatusPill(freshness, tone, Modifier.semantics { contentDescription = freshness })
+            }
         }
     }
 }
