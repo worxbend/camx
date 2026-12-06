@@ -157,6 +157,8 @@ Print files are in `exports/stl/` and `exports/step/`, each already in its print
 
 ## Assembly order
 
+Printable version with the wiring diagram, cut lengths, soldering steps and pre-power checks: [CAMX Mini build guide (PDF)](docs/camx-mini-build-guide.pdf). Rebuild it with `cad/.venv/bin/python -m cad.guide` after `cad.render`.
+
 1. **Spindle.** Drop it into the deck seat from above. Fix it with 3x M2 x 3 from inside the base.
 2. **Pan motor.** Seat its boss in the deck counterbore from below. Fix it with 2x M3 x 4. Push the pinion onto the shaft above the deck.
 3. **Electronics.** Program the ESP32 first (or plan on OTA).
