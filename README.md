@@ -143,7 +143,8 @@ Print files are in `exports/stl/` and `exports/step/`, each already in its print
 |---|---|---|
 | 2 | 28BYJ-48 5 V stepper | pan + tilt, stock JST XHP-5 lead |
 | 2 | ULN2003 driver board (35 x 32 mm) | pan board on the plate, tilt board taped under the deck |
-| 1 | ESP32 DevKitC (WROOM) | on edge, USB end toward +x |
+| 1 | ESP32 DevKit V1 (30-pin) or DevKitC, ESP32-WROOM-32 module | on edge, USB end toward +x. WROVER boards reserve GPIO16/17. |
+| 1 | electrolytic capacitor 470-1000 µF, 10 V or more | across VIN and GND at the ESP32, rides out Wi-Fi current spikes |
 | 1 | USB-C 5 V sink breakout, 12 x 18 mm | must have 5.1 kOhm CC resistors. Use a supply of 1.5 A or more. |
 | 1 | Anker PowerConf C200 | |
 | 1 | USB-C to USB-C cable, Ø4 jacket | camera end: right-angle plug, cable exits down, head about 12.5 x 8 x 18 mm. Host end: straight plug, overmold 12.5 x 6.5 mm or smaller (it must pass the Ø15 bore). Add a USB-A adapter at the host if needed. |
@@ -161,7 +162,7 @@ Printable version with the wiring diagram, cut lengths, soldering steps and pre-
 
 1. **Spindle.** Drop it into the deck seat from above. Fix it with 3x M2 x 3 from inside the base.
 2. **Pan motor.** Seat its boss in the deck counterbore from below. Fix it with 2x M3 x 4. Push the pinion onto the shaft above the deck.
-3. **Electronics.** Program the ESP32 first (or plan on OTA).
+3. **Electronics.** Flash the ESP32 over USB once, with your Wi-Fi and token. Later updates go over Wi-Fi (`pio run -d firmware -e ota -t upload --upload-port <IP>`).
    - Tape the tilt ULN2003 under the deck, on the left (-x).
    - Set the pan ULN2003, the ESP32 and the USB-C board into their ribs on the bottom plate.
    - Wire everything per the table below. Leave the tilt motor socket free.
@@ -185,14 +186,15 @@ The ESP32's USB end faces the inside wall about 1.5 mm away, so no plug fits in 
 
 ## Wiring
 
-The pin map is the one in [`firmware/include/board.hpp`](firmware/include/board.hpp) (same as CAMX Pro, four-phase half-step).
+The pin map is the one in [`firmware/include/board.hpp`](firmware/include/board.hpp) (four-phase half-step). Pan and tilt are swapped relative to CAMX Pro.
 
 | From | To |
 |---|---|
-| ESP32 GPIO16 / 17 / 18 / 19 | pan ULN2003 IN1 / IN2 / IN3 / IN4 |
-| ESP32 GPIO21 / 22 / 23 / 25 | tilt ULN2003 IN1 / IN2 / IN3 / IN4 |
-| USB-C breakout VBUS (5 V) | pan ULN2003 +5 V, tilt ULN2003 +5 V, ESP32 5V pin |
+| ESP32 GPIO21 / 22 / 23 / 25 | pan ULN2003 IN1 / IN2 / IN3 / IN4 |
+| ESP32 GPIO16 / 17 / 18 / 19 | tilt ULN2003 IN1 / IN2 / IN3 / IN4 |
+| USB-C breakout VBUS (5 V) | pan ULN2003 +5 V, tilt ULN2003 +5 V, ESP32 VIN (labelled 5V on a DevKitC) |
 | USB-C breakout GND | both ULN2003 GND, ESP32 GND (common ground) |
+| capacitor + / - (stripe) | ESP32 VIN / GND |
 | pan 28BYJ-48 JST-XH | pan ULN2003 motor socket |
 | tilt 28BYJ-48 JST-XH (through the bore) | tilt ULN2003 motor socket |
 | camera USB-C | host computer (separate path, not through the ESP32) |
@@ -295,6 +297,8 @@ Layout:
   - board mounting holes are not modelled; boards sit in ribs or on foam tape
 
 **Firmware and app, verified.** Firmware: 8 host test suites under AddressSanitizer and UBSan, including the discovery beacon wire format, plus ESP32 builds with and without Wi-Fi. App: 58 tests, including raw HTTP requests checked against the firmware's header rules. On the Android emulator the app received the exact beacon bytes over its UDP socket, connected, referenced, armed and jogged the firmware's controller code through a host simulator, braked on release, and latched STOP when sent to the background.
+
+**Bench findings.** The first powered session found and fixed a timing fault above the default speeds on Wi-Fi (firmware 1.2.0) and swapped pan and tilt pins. An observed travel shortfall and power dropouts are still open. See [docs/known-issues.md](docs/known-issues.md).
 
 **Firmware and app, not verified.** Nothing has run on a real ESP32 or phone: step timing with Wi-Fi traffic, broadcast reception on real routers (client isolation drops it; use add by IP), motor directions and limits, and the app's look on physical screens and with TalkBack. Release APKs are debug-signed, so a newer release may need an uninstall before it installs.
 

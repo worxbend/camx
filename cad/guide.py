@@ -22,7 +22,8 @@ INK, MUTED, LINE = colors.HexColor("#1d1d1f"), colors.HexColor("#6e6e73"), color
 ACCENT, PAPER = colors.HexColor("#8c6a3f"), colors.HexColor("#f5f5f3")
 RED, BLACK = colors.HexColor("#d0342c"), colors.HexColor("#202124")
 SIGNAL = [colors.HexColor(c) for c in ("#f29d38", "#e8c547", "#3f9e5a", "#3a78c2")]  # IN1..IN4
-PAN_PINS, TILT_PINS = (16, 17, 18, 19), (21, 22, 23, 25)  # firmware/include/board.hpp
+PAN_PINS, TILT_PINS = (21, 22, 23, 25), (16, 17, 18, 19)  # firmware/include/board.hpp
+SILK = {16: "RX2", 17: "TX2", 18: "D18", 19: "D19", 21: "D21", 22: "D22", 23: "D23", 25: "D25"}  # DevKit V1 labels
 
 base = getSampleStyleSheet()
 H1 = ParagraphStyle("H1", parent=base["Heading1"], fontName="Helvetica-Bold", fontSize=20, leading=24,
@@ -96,22 +97,33 @@ def bridge(d, points, colour, width=1.6):
     wire(d, points, colour, width)
 
 
+def capacitor(d, x, top, bottom):
+    """Polarised capacitor C1 between two horizontal rails, + at the top."""
+    mid = (top + bottom) / 2
+    d.add(Line(x, top, x, mid + 3, strokeColor=RED, strokeWidth=1.4))
+    d.add(Line(x, mid - 3, x, bottom, strokeColor=BLACK, strokeWidth=1.4))
+    d.add(Line(x - 6, mid + 3, x + 6, mid + 3, strokeColor=INK, strokeWidth=1.6))
+    d.add(Rect(x - 6, mid - 4.5, 12, 1.5, fillColor=INK, strokeColor=INK, strokeWidth=0))
+    d.add(String(x - 9, mid + 6, "+", fontName="Helvetica-Bold", fontSize=8, fillColor=RED, textAnchor="middle"))
+    d.add(String(x - 10, mid - 2.5, "C1", fontName="Helvetica-Bold", fontSize=6.5, fillColor=INK, textAnchor="end"))
+
+
 def wiring_diagram():
     d = Drawing(500, 480)
     green, navy, grey = colors.HexColor("#2f6b4f"), colors.HexColor("#1e2a44"), colors.HexColor("#4a4f5a")
 
-    # ESP32 DevKitC, only the pins used are drawn
+    # ESP32 DevKit V1 (30-pin), only the pins used are drawn, with the board's own labels
     ex, ey, ew, eh = 160, 120, 92, 300
-    board(d, ex, ey, ew, eh, "ESP32 DevKitC", navy)
+    board(d, ex, ey, ew, eh, "ESP32 DevKit V1", navy)
     esp = {}
     for i, g in enumerate(PAN_PINS + TILT_PINS):
         y = ey + eh - 40 - i * 26
         esp[g] = (ex + ew, y)
-        pin(d, ex + ew, y, f"GPIO{g}", "left")
-    esp["5V"], esp["GND"] = (ex, ey + 60), (ex, ey + 34)
-    pin(d, ex, ey + 60, "5V", "right")
-    pin(d, ex, ey + 34, "GND", "right")
-    d.add(String(ex + ew / 2, ey + 10, "USB: programming only", fontName="Helvetica", fontSize=6.5,
+        pin(d, ex + ew, y, f"{SILK[g]} · GPIO{g}", "left")
+    esp["5V"], esp["GND"] = (ex, ey + 72), (ex, ey + 30)
+    pin(d, *esp["5V"], "VIN", "right")
+    pin(d, *esp["GND"], "GND", "right")
+    d.add(String(ex + ew / 2, ey + 10, "micro-USB: flashing only", fontName="Helvetica", fontSize=6.5,
                  fillColor=colors.white, textAnchor="middle"))
 
     # USB-C 5 V sink breakout
@@ -160,7 +172,9 @@ def wiring_diagram():
     wire(d, [(black_x, usb["GND"][1]), (black_x, bottom_y), (black_lane, bottom_y),
              (black_lane, uln["tilt"]["-"][1]), uln["tilt"]["-"]], BLACK, 2.4)
     bridge(d, [(black_lane, uln["tilt"]["-"][1]), (black_lane, uln["pan"]["-"][1]), uln["pan"]["-"]], BLACK, 2.4)
+    capacitor(d, 148, esp["5V"][1], esp["GND"][1])
     for x, y, colour in ((red_x, esp["5V"][1], RED), (red_lane, uln["pan"]["+"][1], RED),
+                         (148, esp["5V"][1], RED), (148, esp["GND"][1], BLACK),
                          (black_x, usb["GND"][1], BLACK), (black_lane, uln["tilt"]["-"][1], BLACK)):
         d.add(Circle(x, y, 3.4, fillColor=colour, strokeColor=colors.white, strokeWidth=0.8))
 
@@ -180,6 +194,7 @@ def legend():
     rows = [["Colour", "Meaning"], ["Red / black, 24 AWG", "5 V and ground, from the USB-C breakout"]]
     rows += [[f"{name}, 28 AWG", f"IN{i + 1} on both drivers (pan and tilt)"]
              for i, name in enumerate(("Orange", "Yellow", "Green", "Blue"))]
+    rows += [["C1, 470-1000 µF, 10 V+", "electrolytic across VIN and GND at the ESP32; stripe (-) to GND"]]
     t = table(rows, [45 * mm, 120 * mm])
     t.setStyle(TableStyle([("TEXTCOLOR", (0, i + 2), (0, i + 2), SIGNAL[i]) for i in range(4)]
                           + [("TEXTCOLOR", (0, 1), (0, 1), RED)]))
@@ -200,7 +215,8 @@ def story():
         ["Qty", "Part", "Note"],
         ["2", "28BYJ-48 5 V stepper", "pan + tilt, stock JST-XH 5-pin lead"],
         ["2", "ULN2003 driver board, 35 x 32 mm", "keep the motor-power jumper fitted"],
-        ["1", "ESP32 DevKitC (WROOM)", "WROVER boards reserve GPIO16/17: do not use"],
+        ["1", "ESP32 DevKit V1 (30-pin) or DevKitC, ESP32-WROOM-32", "WROVER boards reserve GPIO16/17: do not use"],
+        ["1", "Electrolytic capacitor 470-1000 µF, 10 V or more, about Ø8 x 12 mm", "C1: rides out Wi-Fi current spikes"],
         ["1", "USB-C 5 V sink breakout, 12 x 18 mm", "with 5.1 kOhm CC resistors; supply of 1.5 A or more"],
         ["1", "Anker PowerConf C200 webcam", ""],
         ["1", "USB-C to USB-C cable, Ø4 jacket", "right-angle plug at the camera, straight host plug that passes Ø15"],
@@ -237,35 +253,56 @@ def story():
 
     s += [p("3. Connection list and cut lengths", H1), table(cells([
         ["From", "To", "Wire"],
-        ["ESP32 GPIO16 / 17 / 18 / 19", "pan ULN2003 IN1 / IN2 / IN3 / IN4", "28 AWG, 70 mm each"],
-        ["ESP32 GPIO21 / 22 / 23 / 25", "tilt ULN2003 IN1 / IN2 / IN3 / IN4", "28 AWG, 110 mm each"],
-        ["USB-C VBUS", "splice: ESP32 5V, pan +5V, tilt +5V", "24 AWG red: 40 mm to splice, branches 60 / 50 / 100 mm"],
+        ["ESP32 D21 / D22 / D23 / D25 (GPIO21-25)", "pan ULN2003 IN1 / IN2 / IN3 / IN4", "28 AWG, 70 mm each"],
+        ["ESP32 RX2 / TX2 / D18 / D19 (GPIO16-19)", "tilt ULN2003 IN1 / IN2 / IN3 / IN4", "28 AWG, 110 mm each"],
+        ["USB-C VBUS", "splice: ESP32 VIN, pan +5V, tilt +5V", "24 AWG red: 40 mm to splice, branches 60 / 50 / 100 mm"],
         ["USB-C GND", "splice: ESP32 GND, pan GND, tilt GND", "24 AWG black, same lengths"],
+        ["C1 + (long lead)", "ESP32 VIN; C1 - (stripe) to ESP32 GND", "leads cut to 10 mm, sleeved"],
         ["pan 28BYJ-48", "pan ULN2003 motor socket", "stock lead, plug in"],
         ["tilt 28BYJ-48", "tilt ULN2003 motor socket", "stock lead, routed down the spindle bore"],
     ]), [50 * mm, 62 * mm, 58 * mm]),
           p("The pan driver, the ESP32 and the USB-C board sit on the bottom plate. The tilt driver is taped under "
             "the deck. Lengths include slack so the plate can be lifted about 60 mm with everything connected. "
             "Lengths are estimates from the CAD board positions: dry-fit before cutting.", SMALL),
-          p("Pin labels on clones", H2),
-          p("Some 30-pin DevKit boards print RX2 / TX2 for GPIO16 / 17, D16 style names, or VIN instead of 5V. "
-            "Match by GPIO number, not by position. The pin map is in <font face='Courier'>firmware/include/board.hpp"
-            "</font>; change it there if your board differs, and keep the IN1 to IN4 order."),
-          p("Do not power the ESP32 from its own USB port and the USB-C breakout at the same time unless your board "
-            "isolates the two. Program it before final assembly.", WARN), PageBreak()]
+          p("Pin labels on the ESP32 DevKit V1", H2), table(cells([
+              ["Board label", "GPIO", "Side (USB down)", "Connects to"],
+              ["D21", "21", "right", "pan IN1"], ["D22", "22", "right", "pan IN2"],
+              ["D23", "23", "right", "pan IN3"], ["D25", "25", "left", "pan IN4"],
+              ["RX2", "16", "right", "tilt IN1"], ["TX2", "17", "right", "tilt IN2"],
+              ["D18", "18", "right", "tilt IN3"], ["D19", "19", "right", "tilt IN4"],
+              ["VIN", "-", "left, bottom", "5 V rail and C1 +"], ["GND", "-", "both, bottom", "ground rail and C1 -"],
+          ]), [30 * mm, 18 * mm, 32 * mm, 90 * mm]),
+          p("Other boards: match by GPIO number, not by position. A DevKitC labels VIN as 5V. The pin map is in "
+            "<font face='Courier'>firmware/include/board.hpp</font>; change it there if your board differs, and keep "
+            "the IN1 to IN4 order. Never use 3V3 as a supply: it is the regulator output.", SMALL),
+          p("Powering while you test", H2), table(cells([
+              ["Setup", "Use"],
+              ["ESP32 USB only, motors unplugged", "flash and check Wi-Fi and the app. Start here."],
+              ["ESP32 USB only, drivers fed from VIN", "bench tests, one motor at a time. A computer port gives about "
+               "0.5 A; two motors and Wi-Fi need up to 1 A. Resets when a motor starts mean the supply is too weak."],
+              ["ESP32 USB and the USB-C breakout together", "only if VIN measures about 4.6-4.8 V with USB alone (a "
+               "diode isolates USB). At 5.0 V the two supplies tie together and can feed back into the computer."],
+              ["USB-C breakout only", "the finished build. The ESP32's USB port is for flashing."],
+          ]), [55 * mm, 115 * mm]),
+          p("If the board disconnects a second after you plug it in, plug it straight into the computer, not into a "
+            "keyboard or a bus-powered hub: the Wi-Fi start-up spike can be more than the hub supplies.", WARN),
+          PageBreak()]
 
     s += [p("4. Soldering, step by step", H1)]
     s += steps([
         "<b>Dry-fit first.</b> Place the boards in the base and on the plate, route each wire along the wall and "
         "confirm the cut lengths.",
-        "<b>Tin the pads and pins</b>: USB-C VBUS and GND, ESP32 5V, GND and the eight GPIO pins, both drivers' IN1 "
+        "<b>Tin the pads and pins</b>: USB-C VBUS and GND, ESP32 VIN, GND and the eight signal pins, both drivers' IN1 "
         "to IN4 and their +/- power pins. A little flux makes the next joints quick.",
         "<b>Signal wires.</b> Slide 1.5 mm heat-shrink on each 28 AWG wire, solder the ESP32 end, then the driver "
-        "end: GPIO16 to pan IN1 ... GPIO19 to pan IN4, GPIO21 to tilt IN1 ... GPIO25 to tilt IN4. Use the same colour "
-        "for the same IN number on both boards.",
+        "end: D21, D22, D23, D25 to pan IN1 to IN4, and RX2, TX2, D18, D19 to tilt IN1 to IN4. Use the same "
+        "colour for the same IN number on both boards.",
         "<b>Power harness.</b> Solder the red and black 24 AWG leads to VBUS and GND on the USB-C breakout. Make one "
         "splice per rail: twist the lead and its three branches, solder, cover with 3 mm heat-shrink. Solder the "
-        "branches to ESP32 5V/GND, pan +5V/GND and tilt +5V/GND.",
+        "branches to ESP32 VIN/GND, pan +5V/GND and tilt +5V/GND.",
+        "<b>Capacitor C1.</b> Solder it on the back of the ESP32 header: long lead (+) to VIN, striped lead (-) to "
+        "GND. Cut the leads to about 10 mm, sleeve them, and lay the can flat along the board. Reversed, an "
+        "electrolytic can burst.",
         "<b>Insulate.</b> Shrink all sleeves. Put Kapton tape over the back of the upper (tilt) driver before it "
         "goes under the deck, so its pins cannot touch the lower board.",
         "<b>Leave the motor sockets empty</b> until the electrical checks pass.",
@@ -275,7 +312,7 @@ def story():
         "Continuity: each GPIO beeps only to its own IN pin. No beep between neighbouring pins.",
         "Resistance between VBUS and GND on the breakout: well above a few hundred ohms. A beep means a short.",
         "Every GND point (breakout, ESP32, both drivers) beeps to the others: one common ground.",
-        "Both drivers have their motor-power jumper fitted.",
+        "Both drivers have their motor-power jumper fitted. C1's stripe is on the GND side.",
         "Power from a 5 V supply of 1.5 A or more, motors still unplugged. ESP32 and the driver LEDs may flicker "
         "at boot; nothing gets warm.",
         "Flash the firmware (section 7) and check the drivers' inputs stay low while the ESP32 resets. If they "
@@ -314,7 +351,9 @@ def story():
     s += steps([
         "Copy <font face='Courier'>firmware/include/credentials.example.h</font> to "
         "<font face='Courier'>credentials.h</font>. Set your 2.4 GHz Wi-Fi and a random 16-96 character API token.",
-        "With the motors unplugged, flash: <font face='Courier'>pio run -d firmware -e esp32dev -t upload</font>.",
+        "With the motors unplugged, connect the ESP32's own USB port straight to the computer and flash: "
+        "<font face='Courier'>pio run -d firmware -e esp32dev -t upload</font>. <font face='Courier'>pio device list"
+        "</font> shows the port, for example <font face='Courier'>/dev/ttyUSB0</font> for the CP2102 on a DevKit V1.",
         "Install <font face='Courier'>camx-remote-&lt;version&gt;.apk</font> from the GitHub release on a phone on "
         "the same Wi-Fi. The camera appears within a second or two; otherwise add it by IP from the serial log.",
         "Enter the API token once. With the motors released, turn the head by hand to straight ahead and level, "
