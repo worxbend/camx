@@ -32,6 +32,8 @@ class HttpRequest {
     }
     std::string_view path() const { return slice(pathAt_, pathSize_); }
     bool post() const { return post_; }
+    /** CORS preflight: answered without a token, never routed to a handler. */
+    bool options() const { return options_; }
     bool authenticated(std::string_view token) const {
         auto supplied = slice(authAt_, authSize_);
         if (token.empty() || supplied.size() != token.size() + 7 ||
@@ -47,7 +49,7 @@ class HttpRequest {
     std::array<char, 2304> bytes_{};
     size_t used_ = 0, header_ = 0, length_ = 0;
     size_t pathAt_ = 0, pathSize_ = 0, authAt_ = 0, authSize_ = 0;
-    bool valid_ = true, post_ = false;
+    bool valid_ = true, post_ = false, options_ = false;
     std::string_view slice(size_t at, size_t size) const { return {bytes_.data() + at, size}; }
     static bool equalFold(std::string_view a, std::string_view b) {
         if (a.size() != b.size())
@@ -68,9 +70,11 @@ class HttpRequest {
         const auto first = line.find(' '), last = line.rfind(' ');
         if (first == std::string_view::npos || last <= first)
             return false;
-        if (line.substr(0, first) != "GET" && line.substr(0, first) != "POST")
+        const auto method = line.substr(0, first);
+        if (method != "GET" && method != "POST" && method != "OPTIONS")
             return false;
-        post_ = line.substr(0, first) == "POST";
+        post_ = method == "POST";
+        options_ = method == "OPTIONS";
         pathAt_ = first + 1;
         pathSize_ = last - first - 1;
         if (path().empty() || path()[0] != '/' ||

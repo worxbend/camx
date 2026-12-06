@@ -3,6 +3,7 @@
 The ESP32 controls movement only. The Anker C200 sends video directly to the
 host over USB.
 
+**Firmware 1.3.0** adds CORS, so a browser page (the [web remote](../../site/remote/)) can call the API.
 **Firmware 1.2.0** changes no API: it moves stepping to core 1 and adds OTA updates.
 
 **Firmware 1.1.0 (`"api_minor":1`)** adds only optional fields and operations to
@@ -14,10 +15,14 @@ that ignores unknown response fields needs no change. `api_minor` is absent in
 
 ## HTTP and serial
 
-There is no built-in web page: use the CAMX Android app or any HTTP client. Both `GET /api/state` and
+There is no built-in web page: use the CAMX Android app, the web remote, or any HTTP client. Both `GET /api/state` and
 `POST /api/command` require `Authorization: Bearer <API_TOKEN>`.
 POST uses `Content-Type: application/json`, a numeric `Content-Length`, and
-one flat JSON object. There is no CORS access or token query parameter.
+one flat JSON object. There is no token query parameter.
+
+Every reply carries `Access-Control-Allow-Origin: *`, and `OPTIONS` (the browser's CORS preflight) is
+answered `204` without a token, allowing `GET`, `POST`, `Authorization` and `Content-Type`. Any origin is
+safe here because the token travels in a header, never a cookie: a page without the token gets `401`.
 
 The same command object can be sent as one LF-terminated line over physical
 USB serial at 115200 baud. Serial does not require the network token. Startup
@@ -188,7 +193,7 @@ While on Wi-Fi the device broadcasts one UDP datagram per second to
 `255.255.255.255:47800`. It is a single flat JSON object under 256 bytes:
 
 ```json
-{"camx":1,"model":"CAMX Mini","name":"camx-mini","id":"a1b2c30de5f6","fw":"camx-mini-1.2.0","api":1,"api_minor":1,"http":80}
+{"camx":1,"model":"CAMX Mini","name":"camx-mini","id":"a1b2c30de5f6","fw":"camx-mini-1.3.0","api":1,"api_minor":1,"http":80}
 ```
 
 `camx` is the beacon format version, `id` the Wi-Fi MAC as 12 lowercase hex digits,

@@ -33,6 +33,16 @@ int main() {
     CHECK(!feed(head + "13\r\nAuthorization: Bearer other\r\n\r\n" + body).valid());
     CHECK(!feed(head + "+13\r\n\r\n" + body).valid());
     CHECK(!feed(head + "13\r\n folded: nope\r\n\r\n" + body).valid());
+    // CORS preflight from a browser page (e.g. the web remote on GitHub Pages): no body, no token.
+    const std::string preflight = "OPTIONS /api/command HTTP/1.1\r\nHost: device\r\nOrigin: "
+                                  "https://worxbend.github.io\r\nAccess-Control-Request-Method: "
+                                  "POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\n\r\n";
+    auto options = feed(preflight);
+    CHECK(options.complete() && options.options() && !options.post() && options.path() == "/api/command");
+    CHECK(!options.authenticated("secret"));
+    CHECK(!feed("OPTIONS /api/command HTTP/1.1\r\nHost: device\r\nContent-Length: 2\r\n\r\n{}").valid());
+    CHECK(!feed(head + "13\r\n\r\n" + body).options());
+    CHECK(!feed("DELETE /api/state HTTP/1.1\r\nHost: device\r\n\r\n").valid());
     std::mt19937 random(99);
     const auto seed = head + "13\r\n\r\n" + body;
     for (int i = 0; i < 30000; ++i) {

@@ -18,7 +18,7 @@ int main() {
     // Exact wire format: the Android app parses these field names.
     CHECK(std::string(out, n) ==
           R"({"camx":1,"model":"CAMX Mini","name":"camx-mini","id":"a1b2c30de5f6",)"
-          R"("fw":"camx-mini-1.2.0","api":1,"api_minor":1,"http":80})");
+          R"("fw":"camx-mini-1.3.0","api":1,"api_minor":1,"http":80})");
     CHECK(n < camx::discovery::maxSize);
     char tiny[32];
     CHECK(camx::discovery::writeBeacon(mac, 80, tiny, sizeof(tiny)) == 0);

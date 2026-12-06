@@ -40,7 +40,7 @@ camx::HttpRequest request;
 char statusBody[4096]{};
 char serialOutput[4096]{};
 size_t serialSent = 0, serialSize = 0;
-char responseHeader[384]{};
+char responseHeader[512]{};
 const char *response = nullptr;
 size_t responseSize = 0, headerSize = 0, sent = 0;
 uint64_t clientAt = 0;
@@ -171,19 +171,32 @@ size_t makeStatus(camx::Error result, char *buffer, size_t capacity) {
     return camx::writeStatus(scratch, result, storageOk, buffer, capacity);
 }
 
-void respond(int code, const char *type, const char *body, size_t length) {
+// Any origin may call the API: it authenticates with a bearer token, never cookies, so a page
+// without the token gets nothing. This lets the web remote on GitHub Pages reach the camera.
+constexpr char corsHeaders[] = "Access-Control-Allow-Origin: *\r\n";
+constexpr char preflightHeaders[] =
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: "
+    "Authorization, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\n"
+    "Access-Control-Max-Age: 600\r\n";
+
+void respond(int code, const char *type, const char *body, size_t length, const char *extra = "") {
     response = body;
     responseSize = length;
     sent = 0;
-    headerSize = static_cast<size_t>(
-        snprintf(responseHeader, sizeof(responseHeader),
-                 "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: "
-                 "close\r\nCache-Control: no-store\r\nX-Content-Type-Options: "
-                 "nosniff\r\nX-Frame-Options: DENY\r\n\r\n",
-                 code, code == 200 ? "OK" : "Error", type, static_cast<unsigned>(length)));
+    headerSize = static_cast<size_t>(snprintf(
+        responseHeader, sizeof(responseHeader),
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: "
+        "close\r\nCache-Control: no-store\r\nX-Content-Type-Options: "
+        "nosniff\r\nX-Frame-Options: DENY\r\n%s%s\r\n",
+        code, code == 200 ? "OK" : code == 204 ? "No Content" : "Error", type,
+        static_cast<unsigned>(length), corsHeaders, extra));
     clientAt = nowUs();
 }
 void route() {
+    if (request.options()) {
+        respond(204, "text/plain", "", 0, preflightHeaders);
+        return;
+    }
     if (!request.authenticated(API_TOKEN)) {
         static constexpr char denied[] = "{\"error\":\"unauthorized\"}";
         respond(401, "application/json", denied, sizeof(denied) - 1);
