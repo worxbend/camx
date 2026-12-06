@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint workflows
+    name: Lint workflows, test web remote
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -27,6 +27,8 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint" -color
+      - name: Web remote protocol tests
+        run: node --test site/remote/session.test.mjs
 
   firmware:
     name: Build and test firmware

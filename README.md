@@ -5,7 +5,7 @@
 **A pan/tilt head for your webcam that fits in the palm of your hand.**
 
 Two 28BYJ-48 steppers, two ULN2003 drivers and an ESP32, all inside a Ø92 mm base.
-Every part prints on a Bambu Lab A1 mini. Drive it from your phone: the Android app finds it on your Wi-Fi.
+Every part prints on a Bambu Lab A1 mini. Drive it from your phone: the Android app finds it on your Wi-Fi, or open the [web remote](https://worxbend.github.io/camx/remote/) in Chrome.
 
 [![CI](https://github.com/worxbend/camx/actions/workflows/ci.yml/badge.svg)](https://github.com/worxbend/camx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/worxbend/camx?include_prereleases&label=release)](https://github.com/worxbend/camx/releases)
@@ -23,7 +23,7 @@ Every part prints on a Bambu Lab A1 mini. Drive it from your phone: the Android 
 </div>
 
 > [!NOTE]
-> **Status: prototype.** The CAD passes 50 automated checks, the firmware 8 sanitizer test suites, the app 58 tests and an emulator run against the real controller logic. Nothing has been printed, flashed to a board or powered yet.
+> **Status: prototype.** The CAD passes 50 automated checks, the firmware 8 sanitizer test suites, the app 58 tests and an emulator run against the real controller logic. The firmware runs on a bench ESP32 with both motors; see [known issues](docs/known-issues.md). Printing and assembly are not verified yet.
 > Read [Verified vs not verified](#verified-vs-not-verified) before you print.
 
 ## Why it looks like this
@@ -55,7 +55,7 @@ CAMX Mini packs the same electronics as [CAMX Pro](https://github.com/worxbend/c
 | Tilt drive | 2:1 hidden belt | direct drive |
 | Electronics | 2× 28BYJ-48, 2× ULN2003, ESP32 | same |
 | Firmware | ESP32, 2:1 tilt compiled in | same code base and pins, Mini mechanics compiled in (1:1 tilt) |
-| Remote | firmware web panel, web remote, terminal remote | Android app with automatic Wi-Fi discovery |
+| Remote | firmware web panel, web remote, terminal remote | Android app with automatic Wi-Fi discovery, web remote |
 
 ## Quick start
 
@@ -82,6 +82,14 @@ A Kotlin Multiplatform app with a Jetpack Compose UI in [`android/`](android/).
 - **Your token stays on the phone.** Enter the firmware's API token once per camera. The beacon carries no secrets.
 
 The screenshots come from the Android emulator driving the firmware's own controller code through a host simulator.
+
+### Web remote
+
+[worxbend.github.io/camx/remote](https://worxbend.github.io/camx/remote/) drives the camera from a browser, with the same jog pad, speed, reference and STOP. The page is static and talks to the camera directly over your LAN; the IP and token stay in the browser.
+
+- Needs **Chrome or Edge**: allow "local network access" when asked. Firefox and Safari block a secure page from calling a local `http://` device.
+- Needs firmware **1.3.0** or newer, which answers the browser's CORS preflight.
+- Escape is STOP, arrow keys jog. Hiding the tab sends STOP, like the app going to the background.
 
 
 ## Key specs

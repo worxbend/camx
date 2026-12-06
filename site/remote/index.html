@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>CAMX Remote · web</title>
+  <meta name="description" content="Drive a CAMX Mini pan/tilt head on your local network from the browser.">
+  <link rel="stylesheet" href="remote.css">
+  <script type="module" src="remote.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="../">CAMX <b>Remote</b></a>
+    <span id="link" class="link" aria-live="polite"></span>
+  </header>
+
+  <main>
+    <section id="connect" class="card connect" aria-labelledby="connect-title">
+      <h1 id="connect-title">Connect to your camera</h1>
+      <p class="muted">The page talks to the camera directly over your Wi-Fi. Nothing goes through a server.</p>
+      <form id="connect-form">
+        <label>Camera IP
+          <input id="host" name="host" inputmode="decimal" autocomplete="off" placeholder="192.168.1.40" required
+                 pattern="^(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?$">
+        </label>
+        <label>API token
+          <input id="token" name="token" type="password" autocomplete="current-password" required>
+        </label>
+        <label class="check"><input id="remember" type="checkbox" checked> Remember on this browser</label>
+        <button class="primary" type="submit">Connect</button>
+        <p id="connect-error" class="error" role="alert"></p>
+      </form>
+      <details class="help">
+        <summary>It won't connect?</summary>
+        <ul>
+          <li>Use <b>Chrome or Edge</b> and choose <b>Allow</b> when it asks to access devices on your local network.
+            Firefox and Safari block a secure page from calling a local <code>http://</code> device.</li>
+          <li>The camera needs firmware <b>1.3.0</b> or newer, which lets browsers call it.</li>
+          <li>Find the IP in your router or in the camera's serial log. The phone or computer must be on the same Wi-Fi.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section id="remote" class="remote" hidden>
+      <div id="chips" class="chips" aria-live="polite"></div>
+
+      <div class="card readout">
+        <div><span class="label">Pan</span><span id="pan" class="deg">—</span><span id="pan-range" class="range"></span></div>
+        <div><span class="label">Tilt</span><span id="tilt" class="deg">—</span><span id="tilt-range" class="range"></span></div>
+      </div>
+
+      <div id="pad" class="pad" role="application" aria-label="Jog pad. Drag to move. Arrow keys also jog." tabindex="0">
+        <div id="knob" class="knob"></div>
+        <p id="pad-hint" class="pad-hint"></p>
+      </div>
+
+      <div class="card controls">
+        <div class="buttons">
+          <button id="arm" type="button">Arm</button>
+          <button id="reference" type="button">Reference</button>
+          <button id="center" type="button">Center</button>
+        </div>
+        <label class="speed">
+          <span>Speed <b id="speed-value">100 %</b></span>
+          <input id="speed" type="range" min="0.05" max="1" step="0.05" value="1">
+          <small id="speed-detail" class="muted"></small>
+        </label>
+        <button id="disconnect" class="quiet" type="button">Disconnect</button>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <button id="stop" class="stop" type="button" hidden>STOP <small>Esc</small></button>
+
+  <dialog id="reference-dialog">
+    <form method="dialog">
+      <h2>Set reference</h2>
+      <p class="muted">With the motors released, turn the head by hand to a known position, usually straight ahead and level.
+        Then enter the angles it points at.</p>
+      <div class="pair">
+        <label>Pan <input id="ref-pan" type="number" step="0.1" value="0"></label>
+        <label>Tilt <input id="ref-tilt" type="number" step="0.1" value="0"></label>
+      </div>
+      <button id="ref-last" type="button" class="quiet" hidden></button>
+      <div class="dialog-actions">
+        <button value="cancel" class="quiet">Cancel</button>
+        <button id="ref-confirm" value="ok" class="primary">Head is aligned</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
