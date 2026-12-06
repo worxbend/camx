@@ -42,10 +42,10 @@ CI runs all of these.
 
 | ULN2003 input | Pan GPIO | Tilt GPIO |
 |---|---:|---:|
-| IN1 | 16 | 21 |
-| IN2 | 17 | 22 |
-| IN3 | 18 | 23 |
-| IN4 | 19 | 25 |
+| IN1 | 21 | 16 |
+| IN2 | 22 | 17 |
+| IN3 | 23 | 18 |
+| IN4 | 25 | 19 |
 
 Connect to the physical **IN1–IN4 labels in this order**. This is four-phase
 half-step control, not servo PWM, STEP/DIR or current-controlled microstepping.
@@ -86,13 +86,27 @@ software stops; neither disconnects motor power independently of firmware.
    its IP when Wi-Fi connects and starts broadcasting its UDP discovery beacon.
    Open the CAMX app on a phone on the same Wi-Fi, pick the camera and enter the API token.
 
+## Update over Wi-Fi (OTA)
+
+Once a configured build runs, later updates need no USB: an assembled unit never has to be opened.
+
+```sh
+pio run -d firmware -e ota -t upload --upload-port 192.168.1.147   # the camera's IP
+```
+
+The OTA password is `API_TOKEN` from `credentials.h`; `scripts/ota_auth.py` passes it, so keep the
+token the camera runs with. The firmware releases the motors before it writes, and keeps running the
+old image if an upload fails. To move the camera to a new Wi-Fi network or token, edit
+`credentials.h` and upload over the air **while it is still on the old network**. A build that cannot
+join any network can only be recovered over USB.
+
 The `public` build always ignores credentials and has network control disabled.
 It still accepts physical serial commands. No default access point or password
 is created. Configured binaries contain your credentials and must stay private.
 HTTP is for a trusted local network; the bearer token is not encrypted on the
 wire. Use a secured host bridge/VPN for remote access, not a public port forward.
 
-Not yet done on hardware: upload, powered motor test, electrical verification.
+First bench session (2026-12-06): flashing, serial and Wi-Fi control, settings and motor moves work. Since 1.2.0 pan reaches 17.5 deg/s and tilt 60 deg/s on Wi-Fi without timing faults. Every fault found and fixed is in [docs/known-issues.md](../docs/known-issues.md). Not yet done: a completed OTA transfer, electrical verification and a test in the assembled unit.
 
 ## First motion and calibration
 

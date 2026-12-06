@@ -1,4 +1,5 @@
 #pragma once
+#include "version.hpp"
 #include "protocol.hpp"
 #include <cstdarg>
 #include <cstdio>
@@ -34,7 +35,7 @@ inline size_t writeStatus(const Device &device, Error result, bool storageOk, ch
     const auto config = device.controller.config();
     auto b = [](bool value) { return value ? "true" : "false"; };
     json.append(
-        "{\"firmware\":\"camx-mini-1.1.0\",\"api\":1,\"api_minor\":1,\"result\":\"%s\","
+        "{\"firmware\":\"camx-mini-" CAMX_FIRMWARE_VERSION "\",\"api\":1,\"api_minor\":1,\"result\":\"%s\","
         "\"epoch\":%lu,\"seq\":%lu,\"armed\":%s,\"referenced\":%s,\"stopped\":%s,\"moving\":%s,"
         "\"jogging\":%s,\"queued\":%s,\"fault\":\"%s\",\"commissioned\":%s,\"storage_ok\":%s,"
         "\"settings_dirty\":%s,\"eta\":%.3f,\"motion\":{\"speed\":%.6f,\"accel\":%.6f,"

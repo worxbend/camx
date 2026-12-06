@@ -3,6 +3,8 @@
 The ESP32 controls movement only. The Anker C200 sends video directly to the
 host over USB.
 
+**Firmware 1.2.0** changes no API: it moves stepping to core 1 and adds OTA updates.
+
 **Firmware 1.1.0 (`"api_minor":1`)** adds only optional fields and operations to
 API v1: jerk-limited motion, synchronized pan/tilt arrival, runtime speed
 scales, retargeting, named presets, saving the present pose, and a last-pose
@@ -178,7 +180,7 @@ in `fault:"timing_fault"`; a subsequent move is rejected as stopped.
 Use the API from a host bridge for OBS/Stream Deck automation. Keep the token
 on the host, serialize commands, honor busy/latch states and send heartbeats
 while waiting for long moves. Integrations must use the routes and stepper
-command schema documented here. No WebSocket, OTA or camera streaming is implemented in this release.
+command schema documented here. No WebSocket or camera streaming is implemented in this release. Firmware updates go over the air (see the firmware README).
 
 ## LAN discovery
 
@@ -186,7 +188,7 @@ While on Wi-Fi the device broadcasts one UDP datagram per second to
 `255.255.255.255:47800`. It is a single flat JSON object under 256 bytes:
 
 ```json
-{"camx":1,"model":"CAMX Mini","name":"camx-mini","id":"a1b2c30de5f6","fw":"camx-mini-1.1.0","api":1,"api_minor":1,"http":80}
+{"camx":1,"model":"CAMX Mini","name":"camx-mini","id":"a1b2c30de5f6","fw":"camx-mini-1.2.0","api":1,"api_minor":1,"http":80}
 ```
 
 `camx` is the beacon format version, `id` the Wi-Fi MAC as 12 lowercase hex digits,

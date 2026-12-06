@@ -4,6 +4,7 @@
 #include "camx/status.hpp"
 #include "camx/storage.hpp"
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -25,7 +26,8 @@ camx::Device device(1);
 // keeping it off the stack leaves that task's stack for the HTTP and JSON work.
 camx::Device scratch(1);
 SemaphoreHandle_t motorMutex = nullptr;
-esp_timer_handle_t motorTimer = nullptr;
+TaskHandle_t stepTask = nullptr;
+hw_timer_t *stepTimer = nullptr;
 Preferences preferences;
 bool storageOk = true, nvsOpen = false, provisioned = false;
 WiFiServer server(80);
@@ -71,8 +73,8 @@ void applyCoils() {
     }
 }
 
-void motorTick(void *) {
-    // ESP_TIMER_TASK callback, not ISR. No allocation, I/O, logging or flash writes.
+void motorTick() {
+    // Runs in stepLoop on core 1, not in the ISR. No allocation, I/O, logging or flash writes.
     if (xSemaphoreTake(motorMutex, 0) != pdTRUE)
         return;
     const uint64_t began = nowUs();
@@ -86,6 +88,34 @@ void motorTick(void *) {
     applyCoils();
     device.controller.noteTickCost(nowUs() - began);
     xSemaphoreGive(motorMutex);
+}
+
+// Stepping lives on core 1, away from Wi-Fi on core 0. On core 0 the esp_timer task was
+// preempted by Wi-Fi for up to 5 ms, which trips the late-step fault above about 180 steps/s
+// (docs/known-issues.md, issue 1). A hardware timer interrupt only wakes the top-priority
+// task; missed wake-ups collapse into one, like skip_unhandled_events did.
+void IRAM_ATTR onStepTimer() {
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(stepTask, &woken);
+    if (woken == pdTRUE)
+        portYIELD_FROM_ISR();
+}
+
+void stepLoop(void *) {
+    // The interrupt is allocated on the core that attaches it, so attach it here, on core 1.
+    stepTask = xTaskGetCurrentTaskHandle();
+    stepTimer = timerBegin(0, 80, true); // 80 MHz APB / 80 = 1 µs per count
+    if (!stepTimer) {
+        Serial.println("FATAL: step timer unavailable; outputs off");
+        vTaskDelete(nullptr);
+    }
+    timerAttachInterrupt(stepTimer, onStepTimer, true);
+    timerAlarmWrite(stepTimer, 250, true);
+    timerAlarmEnable(stepTimer);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        motorTick();
+    }
 }
 
 void snapshot(camx::Device &copy) {
@@ -262,6 +292,26 @@ void serviceSerial() {
 }
 } // namespace
 
+// Over-the-air updates on TCP/UDP 3232, so a sealed unit never needs its USB port again.
+// The password is the API token (challenge-response, same trust level as the HTTP bearer).
+// Motors are released before the first byte is written; a reboot follows a good image.
+void startOta() {
+    ArduinoOTA.setHostname("camx-mini");
+    ArduinoOTA.setPassword(API_TOKEN);
+    ArduinoOTA.onStart([] {
+        xSemaphoreTake(motorMutex, portMAX_DELAY);
+        device.controller.disarm();
+        applyCoils();
+        xSemaphoreGive(motorMutex);
+        client.stop();
+        Serial.println("OTA update started; motors released");
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("OTA update failed (%u); old firmware still runs\n", static_cast<unsigned>(error));
+    });
+    ArduinoOTA.begin();
+}
+
 void setup() {
     for (auto axis : board::coils)
         for (int pin : axis) {
@@ -294,14 +344,9 @@ void setup() {
         if (!storageOk)
             Serial.println("Settings invalid: reduced defaults loaded; position unreferenced");
     }
-    esp_timer_create_args_t args{};
-    args.callback = motorTick;
-    args.dispatch_method = ESP_TIMER_TASK;
-    args.name = "camx-step";
-    args.skip_unhandled_events = true;
-    if (esp_timer_create(&args, &motorTimer) != ESP_OK ||
-        esp_timer_start_periodic(motorTimer, 250) != ESP_OK) {
-        Serial.println("FATAL: timer unavailable; outputs off");
+    if (xTaskCreatePinnedToCore(stepLoop, "camx-step", 4096, nullptr, configMAX_PRIORITIES - 1,
+                                nullptr, 1) != pdPASS) {
+        Serial.println("FATAL: step task unavailable; outputs off");
         for (;;)
             delay(1000);
     }
@@ -318,8 +363,8 @@ void setup() {
         WiFi.macAddress(mac);
         beaconSize = camx::discovery::writeBeacon(mac, 80, beaconBody, sizeof(beaconBody));
     }
-    Serial.println(
-        "CAMX Mini 1.1.0; coils OFF; manual reference required. Serial JSON: {\"op\":\"state\"}");
+    Serial.println("CAMX Mini " CAMX_FIRMWARE_VERSION
+                   "; coils OFF; manual reference required. Serial JSON: {\"op\":\"state\"}");
     if (!provisioned)
         Serial.println(
             "Wi-Fi control disabled: configure ignored credentials.h (16–96 character token)");
@@ -331,7 +376,12 @@ void loop() {
     if (online && !connected && serialSent == serialSize) {
         Serial.print("Online at ");
         Serial.print(WiFi.localIP());
-        Serial.println("; announcing on UDP 47800 for the CAMX app");
+        Serial.println("; announcing on UDP 47800 for the CAMX app; OTA on port 3232");
+    }
+    static bool otaStarted = false;
+    if (online && !otaStarted) {
+        startOta();
+        otaStarted = true;
     }
     if (!online && connected) {
         xSemaphoreTake(motorMutex, portMAX_DELAY);
@@ -343,7 +393,9 @@ void loop() {
     connected = online;
     serviceSerial();
     serviceHttp();
-    if (online)
+    if (online) {
         serviceBeacon();
+        ArduinoOTA.handle();
+    }
     delay(1);
 }

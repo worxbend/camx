@@ -2,7 +2,8 @@
 #include <array>
 namespace board {
 // Physical ULN2003 labels IN1, IN2, IN3, IN4 (NOT AccelStepper's reordered pins).
-inline constexpr std::array<std::array<int, 4>, 2> coils{{{{16, 17, 18, 19}}, {{21, 22, 23, 25}}}};
+// Axis 0 is pan, axis 1 is tilt. Swapped from CAMX Pro (pan 16-19) to match the first build's harness.
+inline constexpr std::array<std::array<int, 4>, 2> coils{{{{21, 22, 23, 25}}, {{16, 17, 18, 19}}}};
 // Optional normally-closed-to-GND stop contact; open/high latches STOP.
 // Set to 32 after wiring. Disabled by default because no switch is confirmed.
 inline constexpr int stopPin = -1;
