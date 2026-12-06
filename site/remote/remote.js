@@ -9,8 +9,11 @@ let lastNotice = 0;
 $('host').value = saved.host ?? '';
 $('token').value = saved.token ?? '';
 
+// Served by tools/web_remote.py on this computer: go through its same-origin proxy (no CORS needed).
+const LOCAL_PROXY = ['127.0.0.1', 'localhost'].includes(location.hostname);
+
 function baseUrl(host) {
-  return `http://${host}`;
+  return LOCAL_PROXY ? `/camera/${host}` : `http://${host}`;
 }
 
 $('connect-form').addEventListener('submit', (event) => {
