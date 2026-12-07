@@ -24,10 +24,7 @@ import com.worxbend.camx.session.Link
 import com.worxbend.camx.session.SessionState
 
 import kyo.Abort
-import kyo.Absent
 import kyo.Async
-import kyo.Maybe
-import kyo.Present
 import kyo.Scope
 import kyo.Sync
 import kyo.`<`
@@ -98,28 +95,27 @@ final class MainTest extends FunSuite:
       System.getProperty("java.class.path"),
       MainClass,
     ) ++ args
+    // Temp dir plus a fixture token: the child must not read credentials.h.
+    val work    = Files.createTempDirectory("camx-main-test")
     val builder = new ProcessBuilder(command*)
-    val _       = builder.directory(workspace(Path.of("").toAbsolutePath).toFile)
-    val process = builder.start()
-    val exited  = process.waitFor(90, TimeUnit.SECONDS)
-    val stdout  = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
-    val stderr  = new String(process.getErrorStream.readAllBytes(), StandardCharsets.UTF_8)
-    if !exited then
-      process.destroyForcibly()
-      fail(s"camx did not exit: ${args.mkString(" ")}")
-    Finished(process.exitValue(), stdout, stderr)
+    val _       = builder.directory(work.toFile)
+    val _       = builder.environment.put("CAMX_TOKEN", FixtureToken)
+    try
+      val process = builder.start()
+      val exited  = process.waitFor(90, TimeUnit.SECONDS)
+      val stdout  = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
+      val stderr  = new String(process.getErrorStream.readAllBytes(), StandardCharsets.UTF_8)
+      if !exited then
+        process.destroyForcibly()
+        fail(s"camx did not exit: ${args.mkString(" ")}")
+      Finished(process.exitValue(), stdout, stderr)
+    finally
+      val _ = Files.deleteIfExists(work)
 
-  private def workspace(dir: Path): Path =
-    if Files.exists(dir.resolve(CredentialsRelative)) then dir
-    else
-      Maybe(dir.getParent) match
-        case Present(parent) => workspace(parent)
-        case Absent          => dir
-
-  private val Loopback            = "127.0.0.1"
-  private val MainClass           = "com.worxbend.camx.Main"
-  private val CredentialsRelative = "firmware/include/credentials.h"
-  private val WatchdogWarning     =
+  private val Loopback        = "127.0.0.1"
+  private val MainClass       = "com.worxbend.camx.Main"
+  private val FixtureToken    = "camx-test-token"
+  private val WatchdogWarning =
     "camx: an armed camera latches STOP about 5 s after this process exits, " +
       "because a one-shot process does not heartbeat and does not send STOP."
 
