@@ -1,0 +1,30 @@
+----
+GET /api/state HTTP/1.1
+Connection: Upgrade, HTTP2-Settings
+Host: 127.0.0.1:18080
+HTTP2-Settings: AAEAAEAAAAIAAAAAAAMAAAAAAAQBAAAAAAUAAEAAAAYABgAA
+Upgrade: h2c
+User-Agent: Java-http-client/25.0.5.1
+Authorization: Bearer <redacted>
+----
+POST /api/command HTTP/1.1
+Connection: Upgrade, HTTP2-Settings
+Content-Length: 13
+Host: 127.0.0.1:18080
+HTTP2-Settings: AAEAAEAAAAIAAAAAAAMAAAAAAAQBAAAAAAUAAEAAAAYABgAA
+Upgrade: h2c
+User-Agent: Java-http-client/25.0.5.1
+Authorization: Bearer <redacted>
+Content-Type: application/json
+----
+GET /api/state HTTP/1.1
+Host: 127.0.0.1:18080
+User-Agent: Java-http-client/25.0.5.1
+Authorization: Bearer <redacted>
+----
+POST /api/command HTTP/1.1
+Content-Length: 13
+Host: 127.0.0.1:18080
+User-Agent: Java-http-client/25.0.5.1
+Authorization: Bearer <redacted>
+Content-Type: application/json

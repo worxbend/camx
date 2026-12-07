@@ -1,0 +1,12 @@
+//| mvnDeps: ["com.goyeau::mill-scalafix::0.6.2"]
+
+package build
+
+import com.goyeau.mill.scalafix.ScalafixModule
+import mill.*
+import mill.scalalib.SbtModule
+
+/** Throwaway spike: proves cli/.scalafix.conf loads and its DisableSyntax bans fire. */
+object app extends SbtModule with ScalafixModule {
+  def scalaVersion = "3.9.0"
+}

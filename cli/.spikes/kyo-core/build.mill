@@ -1,0 +1,58 @@
+//| mvnDeps: ["com.goyeau::mill-scalafix::0.6.2"]
+
+package build
+
+import com.goyeau.mill.scalafix.ScalafixModule
+import mill.*
+import mill.javalib.*
+import mill.scalalib.SbtModule
+
+/** Kyo core spike: a ticking fiber, a deadline, a typed error, a kyo-test suite and a GraalVM native image. */
+object app extends SbtModule with ScalafixModule with NativeImageModule {
+
+  def scalaVersion = "3.9.0"
+
+  private val kyoVersion = "1.0.0-RC7"
+
+  /** Glyphora's strict set plus the three flags the Kyo README requires: a discarded `A < S` is a lost effect, so
+    * value discard and non-unit statements must be errors, and `strictEquality` keeps `==` honest.
+    */
+  def scalacOptions = super.scalacOptions() ++ Seq(
+    "-deprecation",
+    "-feature",
+    "-unchecked",
+    "-Wunused:all",
+    // Kyo's inline suspension methods carry `@nowarn("msg=anonymous")`; inlined at a call site it suppresses nothing,
+    // and `-Wunused:all` (which includes `nowarn`) reports it without a position. Silence exactly that message.
+    "-Wconf:msg=@nowarn annotation does not suppress any warnings:s",
+    "-Wvalue-discard",
+    "-Wnonunit-statement",
+    "-language:strictEquality",
+    "-Werror",
+    "-release:25",
+  )
+
+  def mvnDeps = Seq(mvn"io.getkyo::kyo-core:$kyoVersion")
+
+  def mainClass = Some("com.worxbend.camx.spike.Main")
+
+  /** GraalVM CE pinned exactly as glyphora pins it; Mill downloads it on first use. */
+  def jvmVersion = "graalvm-community:25.0.2"
+
+  /** Scala 3's `scala.runtime.LazyVals` (in scala-library and every Kyo jar) calls `sun.misc.Unsafe`, so JDK 25
+    * prints four WARNING lines on first use, from the native binary too. The setting is taken from the image builder
+    * JVM and carried into the binary (a runtime `-D` does not help); allowing it there silences the binary.
+    */
+  private val unsafeMemoryAccess = "--sun-misc-unsafe-memory-access=allow"
+
+  def nativeImageOptions = Seq("--no-fallback", "--enable-native-access=ALL-UNNAMED", s"-J$unsafeMemoryAccess")
+
+  /** The same warning on `./mill app.run`, for the same reason. */
+  def forkArgs = Seq(unsafeMemoryAccess)
+
+  object test extends SbtTests with ScalafixModule {
+    def mvnDeps       = Seq(mvn"io.getkyo::kyo-test-runner:$kyoVersion")
+    def testFramework = "kyo.test.runner.SbtFramework"
+    def forkArgs      = Seq(unsafeMemoryAccess)
+  }
+}

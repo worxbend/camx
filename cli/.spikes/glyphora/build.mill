@@ -1,0 +1,68 @@
+//| mvnDeps: ["com.goyeau::mill-scalafix::0.6.2"]
+
+package build
+
+import com.goyeau.mill.scalafix.ScalafixModule
+import mill.*
+import mill.javalib.*
+import mill.javalib.DepSyntax
+import mill.scalalib.SbtModule
+
+/** Throwaway spike: proves glyphora 0.20.0 (Maven Central) + Kyo 1.0.0-RC7 compile under -Werror, pass a Pilot test,
+  * and build a --no-fallback native image. Mirrors glyphora's own build.mill conventions.
+  */
+object app extends SbtModule with NativeImageModule with ScalafixModule {
+
+  def scalaVersion = "3.9.0"
+
+  /** Same pin as glyphora's TuiExampleModule; Mill downloads it. Also the JDK scalac runs under, hence -release:25. */
+  def jvmVersion = "graalvm-community:25.0.2"
+
+  def scalacOptions = super.scalacOptions() ++ Seq(
+    "-deprecation",
+    "-feature",
+    "-unchecked",
+    // -Wunused:all minus `nowarn`. Kyo's inline effect operations (map, andThen, Loop.*, Abort.*) carry
+    // @nowarn("msg=anonymous"); inlined into our code it trips "@nowarn annotation does not suppress any warnings"
+    // with no source position, so -Werror fails on code we cannot change.
+    "-Wunused:imports,privates,locals,explicits,implicits,patvars",
+    "-Werror",
+    "-release:25",
+  )
+
+  def mvnDeps = Seq(
+    mvn"com.worxbend::tui-dsl:0.20.0",
+    mvn"io.getkyo::kyo-core:1.0.0-RC7",
+  )
+
+  def mainClass = Some("com.worxbend.camx.spike.glyphora.Main")
+
+  /** JDK 25 prints "terminally deprecated method in sun.misc.Unsafe" on the first Scala 3 lazy val (LazyVals$) and
+    * JLine's native access prints JEP 472 warnings; either lands on top of the TUI. These flags silence both.
+    * (JVM runs and tests only; see nativeImageOptions for the binary.)
+    */
+  private def quietJdkFlags = Seq("--sun-misc-unsafe-memory-access=allow", "--enable-native-access=ALL-UNNAMED")
+
+  def forkArgs = super.forkArgs() ++ quietJdkFlags
+
+  /** --no-fallback proves no reflection config is needed. The image bakes in the *builder's* Unsafe policy, so the
+    * Unsafe flag goes to the builder JVM (-J); without it the native binary prints the same warning at runtime.
+    */
+  def nativeImageOptions = Seq(
+    "--no-fallback",
+    "--enable-native-access=ALL-UNNAMED",
+    "-J--sun-misc-unsafe-memory-access=allow",
+  )
+
+  object test extends SbtTests with TestModule.Munit with ScalafixModule {
+    def forkArgs = super.forkArgs() ++ quietJdkFlags
+
+    /** One JVM per suite, as glyphora does: RenderThread's registry and AnimationClock are process-global. */
+    def testForkGrouping = Task { discoveredTestClasses().map(Seq(_)) }
+
+    def mvnDeps = super.mvnDeps() ++ Seq(
+      mvn"org.scalameta::munit:1.3.6",
+      mvn"com.worxbend::tui-test:0.20.0",
+    )
+  }
+}

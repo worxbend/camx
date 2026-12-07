@@ -1,0 +1,38 @@
+//| mvnDeps: ["com.goyeau::mill-scalafix::0.6.2"]
+
+package build
+
+import com.goyeau.mill.scalafix.ScalafixModule
+import mill.*
+import mill.javalib.*
+import mill.scalalib.*
+
+/** Throwaway I/O spike: kyo-http vs JDK HttpClient, kyo-schema-json, UDP beacons, on the JVM and as a native image. */
+object spike extends ScalaModule with NativeImageModule with ScalafixModule {
+
+  def scalaVersion = "3.9.0"
+
+  def scalacOptions = super.scalacOptions() ++ Seq(
+    "-deprecation",
+    "-feature",
+    "-unchecked",
+    "-Wunused:all",
+    "-Werror",
+    "-release:25",
+    // kyo-schema's inline Schema factories carry `@nowarn("msg=anonymous")`; inlined into our derivations under
+    // -Wunused:all each one reports itself as unused (no source position), which -Werror turns fatal.
+    "-Wconf:msg=@nowarn annotation does not suppress any warnings:s",
+  )
+
+  def jvmVersion = "graalvm-community:25.0.2"
+
+  def mvnDeps = Seq(
+    mvn"io.getkyo::kyo-core:1.0.0-RC7",
+    mvn"io.getkyo::kyo-http:1.0.0-RC7",
+    mvn"io.getkyo::kyo-schema-json:1.0.0-RC7",
+    mvn"io.getkyo::kyo-system:1.0.0-RC7",
+  )
+
+  def nativeImageOptions =
+    Seq("--no-fallback", "--enable-native-access=ALL-UNNAMED", "-Dsun.misc.unsafe.memory.access=allow")
+}
