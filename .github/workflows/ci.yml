@@ -29,6 +29,12 @@ jobs:
           "$(go env GOPATH)/bin/actionlint" -color
       - name: Web remote protocol tests
         run: node --test site/remote/session.test.mjs
+      - name: CLI installer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends shellcheck
+          shellcheck -x cli/scripts/install.sh cli/scripts/install_test.sh
+          bash cli/scripts/install_test.sh
 
   firmware:
     name: Build and test firmware

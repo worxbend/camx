@@ -245,8 +245,8 @@ After a change to the pan gear or travel in `cad/parameters.json`, run `python3 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | four jobs: lints workflows; CAD (export, stale-export check, geometry tests, renders); firmware (CAD contract, sanitizer tests, ESP32 builds); Android (shared tests, APK, lint). Uploads the CAD and the APK as artifacts |
-| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, then publishes a GitHub release with STL, STEP, renders and source zips, the GLB model, the Android APK, and `SHA256SUMS` |
+| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull requests, manual | four jobs: lints workflows and the CLI installer; CAD (export, stale-export check, geometry tests, renders); firmware (CAD contract, sanitizer tests, ESP32 builds); Android (shared tests, APK, lint). Uploads the CAD and the APK as artifacts |
+| [`release.yml`](.github/workflows/release.yml) | tag `v*` | reruns CI, builds the Linux amd64 and arm64 CLI on those CPUs, then publishes STL, STEP, renders and source zips, the GLB model, the Android APK, `camx-<tag>-linux-amd64.tar.gz`, `camx-<tag>-linux-arm64.tar.gz`, `install.sh`, and `SHA256SUMS` |
 | [`pages.yml`](.github/workflows/pages.yml) | after CI passes on `main` | deploys the [3D viewer](https://worxbend.github.io/camx/) (`site/`) with the GLB model CI just built |
 | [`dependabot.yml`](.github/dependabot.yml) | weekly | grouped updates for the CAD and firmware Python toolchains, the Android Gradle dependencies and the SHA-pinned actions |
 

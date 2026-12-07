@@ -4,6 +4,17 @@ Operator CLI for a CAMX camera. One-shot commands print and exit. `tui` is the k
 
 Run it from `cli/` so token lookup can walk up to the repo.
 
+## Install
+
+Linux amd64 or arm64, glibc 2.39 or newer. The release files are `camx-<tag>-linux-amd64.tar.gz` and `camx-<tag>-linux-arm64.tar.gz`. The script checks `SHA256SUMS`, extracts the one `camx` binary, and installs `$HOME/.local/bin/camx`.
+
+```
+curl --proto '=https' --tlsv1.2 -sSfL \
+  https://github.com/worxbend/camx/releases/latest/download/install.sh | bash
+```
+
+Read `cli/scripts/install.sh` before you pipe it. Other systems use the build steps below. A GitHub release cut before this installer has no `install.sh` asset.
+
 ## Token
 
 The process loads the token. There is no `--token` flag. `CAMX_TOKEN` wins. An empty value is absent. Otherwise the process walks from the working directory to parents and reads `firmware/include/credentials.h`. Do not put the token on a command line, in a log, or in this file.

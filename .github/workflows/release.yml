@@ -15,9 +15,68 @@ jobs:
   verify:
     uses: ./.github/workflows/ci.yml
 
+  cli:
+    name: Native CLI (${{ matrix.asset }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Build on the target CPU. The image is dynamically linked to that
+          # runner's glibc, so a cross compile would not run.
+          - asset: camx-linux-amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - asset: camx-linux-arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/coursier
+            ~/.cache/mill
+          key: mill-cli-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/build.mill', 'cli/.mill-version', 'cli/.mill-jvm-version') }}
+          restore-keys: |
+            mill-cli-${{ runner.os }}-${{ runner.arch }}-
+      - name: Test the CLI
+        if: matrix.arch == 'amd64'
+        working-directory: cli
+        run: ./mill --ticker false __.test
+      - name: Build the native image
+        working-directory: cli
+        # Mill downloads GraalVM from jvmVersion in cli/build.mill.
+        run: ./mill --ticker false app.nativeImage
+      - name: Package the binary
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          case "$ASSET" in
+            camx-linux-amd64 | camx-linux-arm64) ;;
+            *)
+              echo "refusing asset name: $ASSET" >&2
+              exit 1
+              ;;
+          esac
+          bin="cli/out/app/nativeImage.dest/native-executable"
+          test -x "$bin"
+          "$bin" --help >/dev/null
+          install -m 0755 -- "$bin" "$ASSET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish GitHub release
-    needs: verify
+    needs: [verify, cli]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -34,11 +93,25 @@ jobs:
         with:
           name: camx-remote-apk
           path: built/android
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: camx-linux-amd64
+          path: built/cli-amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: camx-linux-arm64
+          path: built/cli-arm64
       - name: Package release assets
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          case "$TAG" in
+            "" | *[!0-9A-Za-z._+-]* | *..*)
+              echo "refusing tag: $TAG" >&2
+              exit 1
+              ;;
+          esac
           out="release"
           mkdir -p "$out"
           (cd built/exports/stl && zip -q -r "../../../$out/camx-mini-$TAG-stl.zip" .)
@@ -47,7 +120,16 @@ jobs:
           cp built/site/model.glb "$out/camx-mini-$TAG.glb"
           cp built/android/camx-remote.apk "$out/camx-remote-$TAG.apk"
           git archive --format=zip --prefix="camx-mini-$TAG/" -o "$out/camx-mini-$TAG-source.zip" HEAD
-          (cd "$out" && sha256sum ./*.zip ./*.glb ./*.apk > SHA256SUMS)
+          for spec in amd64:built/cli-amd64/camx-linux-amd64 arm64:built/cli-arm64/camx-linux-arm64; do
+            slug="${spec%%:*}"
+            src="${spec#*:}"
+            stage="$(mktemp -d)"
+            install -m 0755 "$src" "$stage/camx"
+            tar -C "$stage" -czf "$out/camx-$TAG-linux-$slug.tar.gz" camx
+            rm -rf "$stage"
+          done
+          install -m 0755 cli/scripts/install.sh "$out/install.sh"
+          (cd "$out" && sha256sum ./*.zip ./*.glb ./*.apk ./*.tar.gz ./install.sh > SHA256SUMS)
           ls -l "$out"
       - name: Create release
         env:
@@ -55,5 +137,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" release/*.zip release/*.glb release/*.apk release/SHA256SUMS \
+          gh release create "$TAG" \
+            release/*.zip release/*.glb release/*.apk release/*.tar.gz \
+            release/install.sh release/SHA256SUMS \
             --verify-tag --title "CAMX Mini $TAG" --generate-notes
