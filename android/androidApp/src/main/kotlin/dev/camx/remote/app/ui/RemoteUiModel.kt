@@ -3,7 +3,6 @@ package dev.camx.remote.app.ui
 import androidx.compose.runtime.Immutable
 import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
 import dev.camx.remote.discovery.FoundDevice
-import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.DeviceState
 import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.Pose
@@ -175,9 +174,15 @@ class PresetsUiState(
 }
 
 @Immutable
+data class AxisLimits(
+    val minimum: Double,
+    val maximum: Double,
+)
+
+@Immutable
 data class ReferenceDialogState(
-    val panAxis: Axis,
-    val tiltAxis: Axis,
+    val panLimits: AxisLimits,
+    val tiltLimits: AxisLimits,
     val lastPose: Pose,
 )
 
@@ -215,8 +220,8 @@ internal fun toRemoteRouteState(device: FoundDevice, session: SessionState): Rem
         uiModel = toRemoteUiModel(device, session),
         referenceDialog = deviceState?.let {
             ReferenceDialogState(
-                panAxis = it.pan,
-                tiltAxis = it.tilt,
+                panLimits = AxisLimits(minimum = it.pan.minimum, maximum = it.pan.maximum),
+                tiltLimits = AxisLimits(minimum = it.tilt.minimum, maximum = it.tilt.maximum),
                 lastPose = it.lastPose,
             )
         },

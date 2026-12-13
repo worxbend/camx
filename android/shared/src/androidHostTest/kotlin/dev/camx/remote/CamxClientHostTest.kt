@@ -502,4 +502,89 @@ class CamxClientHostTest {
         }
         assertFalse(lockAcquired.get(), "cancelled collector must never acquire MulticastLock")
     }
+
+    @Test
+    fun truncatedContentLengthBodyMapsToNetworkFailure() = withHttpClient { http ->
+        val partialBody = """{"api":1,"result":"ok"""
+        val (server, worker) = serveOnce(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n$partialBody",
+        )
+        try {
+            val reply = assertIs<Reply.Failed>(CamxClient(http, "http://127.0.0.1:${server.localPort}", "tok").readState())
+            assertEquals(FailureKind.Network, reply.kind)
+            assertEquals("Network error", reply.reason)
+        } finally {
+            server.close()
+            worker.join(2_000)
+        }
+    }
+
+    @Test
+    fun midBodyStallAfter200HeadersMapsToTimeout(): Unit = runBlocking {
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 5_000
+            val release = CountDownLatch(1)
+            val hold = thread(isDaemon = true) {
+                try {
+                    server.accept().use { socket ->
+                        val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val partial = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"api\":1"
+                        socket.getOutputStream().write(partial.toByteArray(Charsets.UTF_8))
+                        socket.getOutputStream().flush()
+                        release.await(5, TimeUnit.SECONDS)
+                    }
+                } catch (_: Exception) {
+                    // Socket closes once the client times out or the test cleans up.
+                }
+            }
+            val fastTimeoutHttp = HttpClient(OkHttp) {
+                expectSuccess = false
+                followRedirects = false
+                install(HttpTimeout) {
+                    requestTimeoutMillis = 2_000
+                    connectTimeoutMillis = 500
+                    socketTimeoutMillis = 150
+                }
+            }
+            try {
+                val client = CamxClient(fastTimeoutHttp, "http://127.0.0.1:${server.localPort}", "valid-token")
+                assertEquals(Reply.Timeout, withTimeout(5_000) { client.readState() })
+            } finally {
+                release.countDown()
+                fastTimeoutHttp.close()
+                hold.interrupt()
+                hold.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun chunkedResponseExceedingMaxBytesMapsToResponseTooLarge() = withHttpClient { http ->
+        val firstChunk = validStateJson()
+        val spacerChunk = " ".repeat(8 * 1024)
+        val chunkedPayload = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: application/json\r\n")
+            append("Transfer-Encoding: chunked\r\n")
+            append("Connection: close\r\n\r\n")
+            append(firstChunk.length.toString(16)).append("\r\n").append(firstChunk).append("\r\n")
+            repeat(5) {
+                append(spacerChunk.length.toString(16)).append("\r\n").append(spacerChunk).append("\r\n")
+            }
+            append("0\r\n\r\n")
+        }
+        val (server, worker) = serveOnce(chunkedPayload)
+        try {
+            val reply = assertIs<Reply.Failed>(CamxClient(http, "http://127.0.0.1:${server.localPort}", "tok").readState())
+            assertEquals(FailureKind.InvalidPayload, reply.kind)
+            assertEquals("Response too large", reply.reason)
+        } finally {
+            server.close()
+            worker.join(2_000)
+        }
+    }
 }

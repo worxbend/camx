@@ -36,7 +36,7 @@ sealed class Command(val op: String) {
     }
     data class Motion(val speed: Double) : Command("motion") {
         init {
-            require(speed.isFinite() && speed in SPEED_SCALE_MIN..SPEED_SCALE_MAX) {
+            require(isValidSpeedScale(speed)) {
                 "speed scale must be $SPEED_SCALE_MIN..$SPEED_SCALE_MAX"
             }
         }
@@ -94,7 +94,14 @@ sealed class Command(val op: String) {
     }
 }
 
-private fun requireSlot(slot: Int) = require(slot in 0 until PRESET_SLOTS) { "slot must be 0..7" }
+private fun requireSlot(slot: Int) = require(isValidPresetSlot(slot)) { "slot must be 0..7" }
+
+/** Valid preset slot index in `0 until PRESET_SLOTS` (0..7). */
+fun isValidPresetSlot(slot: Int): Boolean = slot in 0 until PRESET_SLOTS
+
+/** Valid runtime speed scale in [SPEED_SCALE_MIN]..[SPEED_SCALE_MAX] (0.05..1.0). */
+fun isValidSpeedScale(speed: Double): Boolean =
+    speed.isFinite() && speed in SPEED_SCALE_MIN..SPEED_SCALE_MAX
 
 /** Up to 16 printable ASCII characters other than `"` and `\`, so it never needs escaping. */
 fun isValidPresetName(name: String): Boolean =

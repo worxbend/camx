@@ -36,6 +36,7 @@ private const val MIN_RESPONSE_BUFFER_BYTES = 256
 private const val DEFAULT_RESPONSE_BUFFER_BYTES = 4_096
 private const val MAX_HOSTNAME_LENGTH = 253
 private const val MAX_HOST_LABEL_LENGTH = 63
+private const val MAX_CAUSE_DEPTH = 16
 
 /**
  * Valid API tokens are non-empty, at most [API_TOKEN_MAX_BYTES] bytes, and contain only
@@ -97,15 +98,15 @@ class CamxClient(
             prepare().execute { response -> parseReply(response) }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: HttpRequestTimeoutException) {
-            Reply.Timeout
-        } catch (_: ConnectTimeoutException) {
-            Reply.Timeout
-        } catch (_: SocketTimeoutException) {
-            Reply.Timeout
-        } catch (_: Exception) {
-            // Never forward raw Ktor/OkHttp exception text: it can embed request headers or tokens.
-            Reply.Failed("Network error", FailureKind.Network)
+        } catch (e: Exception) {
+            // Ktor's ByteChannel.closedCause wraps non-CopyableThrowable causes (like SocketTimeoutException)
+            // in ClosedByteChannelException, so walk the cause chain to preserve Reply.Timeout classification.
+            if (e.hasTimeoutCause()) {
+                Reply.Timeout
+            } else {
+                // Never forward raw Ktor/OkHttp exception text: it can embed request headers or tokens.
+                Reply.Failed("Network error", FailureKind.Network)
+            }
         }
     }
 
@@ -145,7 +146,10 @@ class CamxClient(
                 buffer = buffer.copyOf((buffer.size * 2).coerceAtMost(MAX_RESPONSE_BYTES + 1))
             }
             val read = channel.readAvailable(buffer, total, buffer.size - total)
-            if (read < 0) break
+            if (read < 0) {
+                channel.closedCause?.let { throw it }
+                break
+            }
             total += read
             if (total > MAX_RESPONSE_BYTES) {
                 channel.cancel()
@@ -154,6 +158,24 @@ class CamxClient(
         }
         return buffer.decodeToString(startIndex = 0, endIndex = total)
     }
+}
+
+private fun Throwable.hasTimeoutCause(): Boolean {
+    var current: Throwable? = this
+    var depth = 0
+    while (current != null && depth < MAX_CAUSE_DEPTH) {
+        if (current is HttpRequestTimeoutException ||
+            current is ConnectTimeoutException ||
+            current is SocketTimeoutException
+        ) {
+            return true
+        }
+        val next = current.cause
+        if (next === current) break
+        current = next
+        depth++
+    }
+    return false
 }
 
 private fun initialResponseBufferSize(declaredLength: Long?): Int =

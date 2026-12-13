@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -63,6 +64,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -329,6 +331,7 @@ private fun DeviceCard(
     onForget: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val largeFont = LocalDensity.current.fontScale >= LARGE_FONT_SCALE_THRESHOLD
     Surface(
         onClick = { onConnect(device.key) },
         modifier = modifier,
@@ -336,40 +339,84 @@ private fun DeviceCard(
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         tonalElevation = 1.dp,
     ) {
-        Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Spacer(
-                Modifier
-                    .size(48.dp)
-                    .drawWithCache {
-                        val lensRadius = size.minDimension * 0.3f
-                        onDrawBehind {
-                            drawCircle(ChampagneGradient)
-                            drawCircle(LensCenter, radius = lensRadius)
-                        }
-                    },
-            )
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                Text(device.name, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = device.detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (device.isManual) {
-                TextButton(
-                    onClick = { onForget(device.key) },
-                    modifier = Modifier.semantics { contentDescription = "Forget ${device.name}" },
-                ) {
-                    Text("Forget", modifier = Modifier.clearAndSetSemantics {})
+        if (largeFont) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    DeviceLensBadge()
+                    Spacer(Modifier.width(16.dp))
+                    DeviceMetadata(device = device, maxNameLines = 2, modifier = Modifier.weight(1f))
                 }
-            } else if (device.isFading) {
-                StatusPill("Signal fading", Tone.Warn)
-            } else {
-                StatusPill("Live", Tone.Good)
+                DeviceCardTrailing(device = device, onForget = onForget)
+            }
+        } else {
+            Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                DeviceLensBadge()
+                Spacer(Modifier.width(16.dp))
+                DeviceMetadata(device = device, maxNameLines = 1, modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(12.dp))
+                DeviceCardTrailing(device = device, onForget = onForget)
             }
         }
+    }
+}
+
+@Composable
+private fun DeviceLensBadge() {
+    Spacer(
+        Modifier
+            .size(48.dp)
+            .drawWithCache {
+                val lensRadius = size.minDimension * 0.3f
+                onDrawBehind {
+                    drawCircle(ChampagneGradient)
+                    drawCircle(LensCenter, radius = lensRadius)
+                }
+            },
+    )
+}
+
+@Composable
+private fun DeviceMetadata(
+    device: DiscoverDeviceItem,
+    maxNameLines: Int,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Text(
+            text = device.name,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = maxNameLines,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = device.detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun DeviceCardTrailing(
+    device: DiscoverDeviceItem,
+    onForget: (String) -> Unit,
+) {
+    if (device.isManual) {
+        TextButton(
+            onClick = { onForget(device.key) },
+            modifier = Modifier.semantics { contentDescription = "Forget ${device.name}" },
+        ) {
+            Text("Forget", modifier = Modifier.clearAndSetSemantics {})
+        }
+    } else if (device.isFading) {
+        StatusPill("Signal fading", Tone.Warn)
+    } else {
+        StatusPill("Live", Tone.Good)
     }
 }
 

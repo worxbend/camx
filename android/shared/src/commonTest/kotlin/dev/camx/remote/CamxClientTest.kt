@@ -26,12 +26,17 @@ import io.ktor.http.HttpProtocolVersion
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.util.date.GMTDate
+import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
+import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
+import kotlinx.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -156,9 +161,11 @@ class CamxClientTest {
         val base = validStateJson()
         val exactLimit = base + " ".repeat(MAX_RESPONSE_BYTES - base.length)
         assertEquals(MAX_RESPONSE_BYTES, exactLimit.encodeToByteArray().size)
-        val exactEngine = FakeHttpEngine(responseOf(HttpStatusCode.OK, exactLimit))
-        HttpClient(exactEngine) { camxDefaults() }.use { http ->
-            assertTrue(assertIs<Reply.State>(CamxClient(http, "http://10.0.0.5", validToken).readState()).accepted)
+        for (withLength in listOf(true, false)) {
+            val exactEngine = FakeHttpEngine(responseOf(HttpStatusCode.OK, exactLimit, includeContentLength = withLength))
+            HttpClient(exactEngine) { camxDefaults() }.use { http ->
+                assertTrue(assertIs<Reply.State>(CamxClient(http, "http://10.0.0.5", validToken).readState()).accepted)
+            }
         }
 
         val overLimit = exactLimit + " "
@@ -228,6 +235,69 @@ class CamxClientTest {
     ) { client, _ ->
         assertFailsWith<CancellationException> { client.readState() }
         assertFailsWith<CancellationException> { client.command("""{"op":"stop"}""") }
+    }
+
+    @Test
+    fun midBodyChannelClosurePropagatesCauseAndCancellation() = runTest {
+        suspend fun closedMidBodyResponse(
+            request: HttpRequestData,
+            cause: Throwable,
+        ): HttpResponseData {
+            val channel = ByteChannel(autoFlush = true)
+            // Write a partial prefix under the 4 KiB initial buffer, then cancel mid-stream so the
+            // first readAvailable fills 0 < total < buffer.size and the second exits via read < 0.
+            channel.writeFully("""{"api":1,"result":"ok"""".encodeToByteArray())
+            launch {
+                yield()
+                channel.cancel(cause)
+            }
+            val headers = HeadersBuilder().apply {
+                append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            }.build()
+            return HttpResponseData(
+                statusCode = HttpStatusCode.OK,
+                requestTime = GMTDate.START,
+                headers = headers,
+                version = HttpProtocolVersion.HTTP_1_1,
+                body = channel,
+                callContext = request.executionContext,
+            )
+        }
+
+        // CancellationException mid-body must rethrow rather than decoding a truncated buffer.
+        val cancelEngine = FakeHttpEngine { request ->
+            closedMidBodyResponse(request, CancellationException("mid-body cancel"))
+        }
+        HttpClient(cancelEngine) { camxDefaults() }.use { http ->
+            val client = CamxClient(http, "http://10.0.0.5", validToken)
+            assertFailsWith<CancellationException> { client.readState() }
+            assertFailsWith<CancellationException> { client.command("""{"op":"stop"}""") }
+        }
+
+        // Timeout causes mid-body must map to Reply.Timeout rather than InvalidPayload.
+        val timeoutCauses = listOf<() -> Throwable>(
+            { SocketTimeoutException("mid-body socket timeout") },
+            { HttpRequestTimeoutException("http://10.0.0.5/api/state", 2_000L) },
+        )
+        for (createCause in timeoutCauses) {
+            val timeoutEngine = FakeHttpEngine { request -> closedMidBodyResponse(request, createCause()) }
+            HttpClient(timeoutEngine) { camxDefaults() }.use { http ->
+                val client = CamxClient(http, "http://10.0.0.5", validToken)
+                assertEquals(Reply.Timeout, client.readState())
+                assertEquals(Reply.Timeout, client.command("""{"op":"stop"}"""))
+            }
+        }
+
+        // IOException mid-body must map to FailureKind.Network rather than InvalidPayload.
+        val ioEngine = FakeHttpEngine { request ->
+            closedMidBodyResponse(request, IOException("stream reset with $validToken"))
+        }
+        HttpClient(ioEngine) { camxDefaults() }.use { http ->
+            val reply = assertIs<Reply.Failed>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+            assertEquals(FailureKind.Network, reply.kind)
+            assertEquals("Network error", reply.reason)
+            assertFalse(reply.reason.contains(validToken))
+        }
     }
 
     @Test

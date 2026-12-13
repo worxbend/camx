@@ -23,6 +23,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import dev.camx.remote.app.ui.CamxTheme
 import dev.camx.remote.app.ui.DiscoverAction
 import dev.camx.remote.app.ui.DiscoverScreen
+import dev.camx.remote.app.ui.RemoteAction
 import dev.camx.remote.app.ui.RemoteRouteState
 import dev.camx.remote.app.ui.RemoteScreen
 import dev.camx.remote.app.ui.TokenDialog
@@ -97,7 +98,7 @@ internal fun CamxApp(viewModel: CamxViewModel) {
     }
 
     BackHandler(enabled = currentActiveDevice != null) {
-        viewModel.disconnect()
+        viewModel.onRemoteAction(RemoteAction.Disconnect)
     }
 
     TokenPromptHost(viewModel = viewModel)

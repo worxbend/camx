@@ -386,6 +386,126 @@ class StorageTest {
     }
 
     @Test
+    fun androidKeyStoreTokenCipherRecoversWhenLoadKeyThrowsDuringEncrypt() {
+        val loadFailures: List<() -> Throwable> = listOf(
+            { GeneralSecurityException("corrupted keystore alias") },
+            { ProviderException("KeyMint load failure") },
+        )
+        for (failure in loadFailures) {
+            var failFirstLoad = true
+            lateinit var backend: InMemoryTokenKeyBackend
+            backend = InMemoryTokenKeyBackend(
+                initialKey = null,
+                onLoad = {
+                    if (failFirstLoad) {
+                        failFirstLoad = false
+                        throw failure()
+                    }
+                    backend.currentKey
+                },
+            )
+            val cipher = AndroidKeyStoreTokenCipher(backend)
+
+            val encrypted = cipher.encrypt("recovered-after-load-error")
+            assertEquals(1, backend.deleteCount.get(), "corrupted alias must be deleted once")
+            assertEquals(1, backend.generateCount.get(), "fresh key must be generated once")
+            assertEquals(
+                DecryptResult.Decrypted("recovered-after-load-error", needsMigration = false),
+                cipher.decrypt(encrypted),
+            )
+        }
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherContinuesRotationWhenDeleteKeyThrows() {
+        val deleteFailures: List<() -> Throwable> = listOf(
+            { GeneralSecurityException("deleteEntry rejected") },
+            { ProviderException("KeyMint delete failure") },
+        )
+        for (failure in deleteFailures) {
+            // Rotation triggered by an invalidated pre-existing key.
+            val recreateBackend = InMemoryTokenKeyBackend(
+                initialKey = invalidAesLengthKey(),
+                onDelete = { throw failure() },
+            )
+            val recreateCipher = AndroidKeyStoreTokenCipher(recreateBackend)
+            val recreateEncrypted = recreateCipher.encrypt("rotated-despite-delete-error")
+            assertEquals(1, recreateBackend.deleteCount.get())
+            assertEquals(1, recreateBackend.generateCount.get())
+            assertEquals(
+                DecryptResult.Decrypted("rotated-despite-delete-error", needsMigration = false),
+                recreateCipher.decrypt(recreateEncrypted),
+            )
+
+            // Rotation triggered by loadKey() failing in getOrCreateKey().
+            var failFirstLoad = true
+            lateinit var loadBackend: InMemoryTokenKeyBackend
+            loadBackend = InMemoryTokenKeyBackend(
+                initialKey = null,
+                onLoad = {
+                    if (failFirstLoad) {
+                        failFirstLoad = false
+                        throw GeneralSecurityException("corrupted key entry")
+                    }
+                    loadBackend.currentKey
+                },
+                onDelete = { throw failure() },
+            )
+            val loadCipher = AndroidKeyStoreTokenCipher(loadBackend)
+            val loadEncrypted = loadCipher.encrypt("load-rotated-despite-delete-error")
+            assertEquals(1, loadBackend.deleteCount.get())
+            assertEquals(1, loadBackend.generateCount.get())
+            assertEquals(
+                DecryptResult.Decrypted("load-rotated-despite-delete-error", needsMigration = false),
+                loadCipher.decrypt(loadEncrypted),
+            )
+        }
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherSurfacesIoExceptionWhenRotatedReplacementOrGenerateKeyFails() {
+        val replacementFailureCases: List<Triple<() -> SecretKey, () -> SecretKey, (Throwable) -> Boolean>> = listOf(
+            Triple(::invalidAesLengthKey, ::invalidAesLengthKey) { it is GeneralSecurityException },
+            Triple({ providerFailingKey() }, { providerFailingKey() }) { it is ProviderException },
+        )
+        for ((preExistingFactory, brokenReplacementFactory, matchesCause) in replacementFailureCases) {
+            val backend = InMemoryTokenKeyBackend(
+                initialKey = preExistingFactory(),
+                keyFactory = brokenReplacementFactory,
+            )
+            val cipher = AndroidKeyStoreTokenCipher(backend)
+
+            val failure = assertFailsWith<IOException> { cipher.encrypt("replacement-fails-encrypt") }
+            assertTrue(
+                generateSequence<Throwable>(failure) { it.cause }.any(matchesCause),
+                "expected security cause in IOException chain",
+            )
+            assertEquals(1, backend.deleteCount.get(), "rotation must delete at most once")
+            assertEquals(1, backend.generateCount.get(), "rotation must generate at most once")
+        }
+
+        val generateFailureCases: List<Pair<() -> Throwable, (Throwable) -> Boolean>> = listOf(
+            { GeneralSecurityException("keygen denied") } to { it is GeneralSecurityException },
+            { ProviderException("KeyMint keygen failed") } to { it is ProviderException },
+        )
+        for ((generateError, matchesCause) in generateFailureCases) {
+            val backend = InMemoryTokenKeyBackend(
+                initialKey = providerFailingKey(),
+                onGenerate = { throw generateError() },
+            )
+            val cipher = AndroidKeyStoreTokenCipher(backend)
+
+            val failure = assertFailsWith<IOException> { cipher.encrypt("generate-fails") }
+            assertTrue(
+                generateSequence<Throwable>(failure) { it.cause }.any(matchesCause),
+                "expected generateKey security cause in IOException chain",
+            )
+            assertEquals(1, backend.deleteCount.get(), "failed generateKey must not retry delete")
+            assertEquals(1, backend.generateCount.get(), "failed generateKey must not retry generate")
+        }
+    }
+
+    @Test
     fun androidKeyStoreTokenCipherReturnsInvalidWhenExistingKeyMissingOrLoadFails() {
         val seedBackend = InMemoryTokenKeyBackend()
         val encrypted = AndroidKeyStoreTokenCipher(seedBackend).encrypt("valid-token-abc")
@@ -628,6 +748,8 @@ class StorageTest {
 private class InMemoryTokenKeyBackend(
     initialKey: SecretKey? = null,
     private val onLoad: (() -> SecretKey?)? = null,
+    private val onDelete: (() -> Unit)? = null,
+    private val onGenerate: (() -> SecretKey)? = null,
     private val keyFactory: () -> SecretKey = ::generateAes256Key,
 ) : TokenKeyBackend {
     @Volatile
@@ -639,12 +761,15 @@ private class InMemoryTokenKeyBackend(
 
     override fun deleteKey() {
         deleteCount.incrementAndGet()
+        onDelete?.invoke()
         currentKey = null
     }
 
     override fun generateKey(): SecretKey {
         generateCount.incrementAndGet()
-        return keyFactory().also { currentKey = it }
+        val generated = onGenerate?.invoke() ?: keyFactory()
+        currentKey = generated
+        return generated
     }
 }
 

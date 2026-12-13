@@ -5,14 +5,17 @@ import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.Reply
 import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.protocol.Command
+import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.session.Link
+import dev.camx.remote.session.friendlyResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -613,6 +616,259 @@ class CameraSessionControllerTest {
             assertEquals(1, harness.closeCount())
             assertEquals("onClose", events.last())
             assertEquals(setOf("stop-a-cancelled", "stop-b-cancelled"), events.dropLast(1).toSet())
+        }
+    }
+
+    @Test
+    fun sendCommandStopRedirectsToEmergencyStopAndCancelsActiveNudge() {
+        val events = mutableListOf<String>()
+        val jogBodies = mutableListOf<String>()
+        val stopGate = CompletableDeferred<Reply>()
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                when {
+                    body.contains("\"jog\"") -> {
+                        jogBodies += body
+                        null
+                    }
+                    body.contains("\"stop\"") -> {
+                        events += "stop-started"
+                        val reply = stopGate.await()
+                        events += "stop-finished"
+                        reply
+                    }
+                    else -> null
+                }
+            }
+        }
+
+        runControllerTest(
+            transportFactory = { _, _ -> transport },
+            onClose = { events += "onClose" },
+        ) { harness ->
+            harness.controller.open(sampleDevice(), "tok")
+            runCurrent()
+            harness.controller.send(Command.Arm)
+            runCurrent()
+
+            harness.controller.nudge(JogVector(0.5, 0.0))
+            advanceTimeBy(200)
+            assertTrue(jogBodies.isNotEmpty())
+
+            // Command.Stop passed to send() must route to stop() instead of throwing IllegalArgumentException.
+            harness.controller.send(Command.Stop)
+            runCurrent()
+            assertEquals(listOf("stop-started"), events)
+
+            val jogsAtStop = jogBodies.size
+            harness.controller.clear()
+            runCurrent()
+            assertEquals(0, harness.closeCount(), "clear() must await STOP initiated via send(Command.Stop)")
+
+            stopGate.complete(Reply.State(200, transport.snapshot(stopped = true)))
+            advanceTimeBy(800)
+            runCurrent()
+            assertEquals(jogsAtStop, jogBodies.size, "send(Command.Stop) must cancel active nudge")
+            assertEquals(listOf("stop-started", "stop-finished", "onClose"), events)
+            assertEquals(1, harness.closeCount())
+        }
+    }
+
+    @Test
+    fun synchronousStopUnderUnconfinedDispatcherCleansActiveStopJobsAndClosesImmediately() {
+        val transport = ScriptedTransport()
+
+        runControllerTest(
+            transportFactory = { _, _ -> transport },
+            createDispatcher = ::UnconfinedTestDispatcher,
+        ) { harness ->
+            harness.controller.open(sampleDevice(), "tok")
+            harness.controller.send(Command.Arm)
+            assertTrue(harness.controller.activeSession.value?.state?.owned == true)
+
+            // Synchronous STOP completion must clear activeStopJobs and activeSessionStopJob immediately.
+            harness.controller.stop()
+            assertTrue(transport.stopped)
+
+            harness.controller.clear()
+            assertEquals(1, harness.closeCount(), "clear() must invoke onClose() immediately without waiting")
+        }
+    }
+
+    @Test
+    fun backgroundForegroundRearmBackgroundAndClearAwaitsBothStopsBeforeOnClose() {
+        val events = mutableListOf<String>()
+        val stopGates = listOf(CompletableDeferred<Reply>(), CompletableDeferred<Reply>())
+        var stopRequests = 0
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (body.contains("\"stop\"")) {
+                    val index = stopRequests++
+                    val label = "stop-${index + 1}"
+                    events += "$label-started"
+                    val reply = stopGates[index].await()
+                    events += "$label-finished"
+                    reply
+                } else {
+                    null
+                }
+            }
+        }
+
+        runControllerTest(
+            transportFactory = { _, _ -> transport },
+            onClose = { events += "onClose" },
+        ) { harness ->
+            harness.controller.open(sampleDevice(), "tok")
+            runCurrent()
+            harness.controller.send(Command.Arm)
+            runCurrent()
+            assertTrue(harness.controller.activeSession.value?.state?.owned == true)
+
+            // First background dispatches STOP #1, which stays in flight.
+            harness.controller.onBackground()
+            runCurrent()
+            assertEquals(1, stopRequests)
+            assertEquals(listOf("stop-1-started"), events)
+
+            // Returning to foreground clears activeSessionStopJob, re-arms, and backgrounds again -> STOP #2.
+            harness.controller.onForeground()
+            runCurrent()
+            harness.controller.send(Command.Arm)
+            runCurrent()
+            assertTrue(harness.controller.activeSession.value?.state?.owned == true)
+
+            harness.controller.onBackground()
+            runCurrent()
+            assertEquals(2, stopRequests)
+            assertEquals(listOf("stop-1-started", "stop-2-started"), events)
+
+            harness.controller.clear()
+            runCurrent()
+            assertEquals(0, harness.closeCount(), "onClose() must wait for both in-flight STOPs")
+
+            stopGates[0].complete(Reply.State(200, transport.snapshot(stopped = true)))
+            runCurrent()
+            assertEquals(0, harness.closeCount(), "onClose() must still wait for STOP #2")
+
+            stopGates[1].complete(Reply.State(200, transport.snapshot(stopped = true)))
+            runCurrent()
+            assertEquals(
+                listOf("stop-1-started", "stop-2-started", "stop-1-finished", "stop-2-finished", "onClose"),
+                events,
+            )
+            assertEquals(1, harness.closeCount())
+        }
+    }
+
+    @Test
+    fun noticesForwardActiveSessionSuppressDetachedSessionAndTerminateOnClear() {
+        val deviceA = sampleDevice(id = "aaaaaaaaaaaa", name = "cam-a", host = "192.168.1.10")
+        val deviceB = sampleDevice(id = "bbbbbbbbbbbb", name = "cam-b", host = "192.168.1.20")
+        val stopGateA = CompletableDeferred<Reply>()
+        val transportA = ScriptedTransport().apply {
+            onCommand = { body ->
+                when {
+                    body.contains("\"reference\"") ->
+                        Reply.State(409, snapshot().copy(result = FirmwareCode.Busy.wireValue))
+                    body.contains("\"stop\"") -> stopGateA.await()
+                    else -> null
+                }
+            }
+        }
+        val transportB = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (body.contains("\"reference\"")) {
+                    Reply.State(409, snapshot().copy(result = FirmwareCode.Range.wireValue))
+                } else {
+                    null
+                }
+            }
+        }
+
+        runControllerTest(
+            transportFactory = { device, _ -> if (device.key == deviceA.key) transportA else transportB },
+        ) { harness ->
+            val notices = mutableListOf<String>()
+            val collectorJob = launch {
+                harness.controller.notices.collect { notices += it }
+            }
+            runCurrent()
+
+            harness.controller.open(deviceA, "tok-a")
+            runCurrent()
+            harness.controller.send(Command.Reference(0.0, 0.0))
+            runCurrent()
+            assertEquals(listOf(friendlyResult(FirmwareCode.Busy)), notices)
+
+            // Arm device A, switch to device B so A detaches with an in-flight STOP that fails with Timeout.
+            harness.controller.send(Command.Arm)
+            runCurrent()
+            harness.controller.open(deviceB, "tok-b")
+            runCurrent()
+
+            stopGateA.complete(Reply.Timeout)
+            runCurrent()
+            assertEquals(
+                listOf(friendlyResult(FirmwareCode.Busy)),
+                notices,
+                "detached session A notices must not forward after switching to device B",
+            )
+
+            // Active session B still forwards notices.
+            harness.controller.send(Command.Reference(0.0, 0.0))
+            runCurrent()
+            assertEquals(
+                listOf(friendlyResult(FirmwareCode.Busy), friendlyResult(FirmwareCode.Range)),
+                notices,
+            )
+
+            // clear() closes the notices channel so collectors terminate cleanly.
+            harness.controller.clear()
+            runCurrent()
+            assertTrue(collectorJob.isCompleted, "notices collector must complete cleanly on clear()")
+        }
+    }
+
+    @Test
+    fun noticesBufferRetainsNewestSixtyFourOnDropOldestOverflowAndCompletesOnClear() {
+        val totalNotices = 70
+        var noticeIndex = 0
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (body.contains("\"reference\"")) {
+                    val code = "notice_${noticeIndex++}"
+                    Reply.State(409, snapshot().copy(result = code))
+                } else {
+                    null
+                }
+            }
+        }
+
+        runControllerTest(transportFactory = { _, _ -> transport }) { harness ->
+            harness.controller.open(sampleDevice(), "tok")
+            runCurrent()
+
+            repeat(totalNotices) {
+                harness.controller.send(Command.Reference(0.0, 0.0))
+                runCurrent()
+            }
+
+            val received = mutableListOf<String>()
+            val collectorJob = launch {
+                harness.controller.notices.collect { received += it }
+            }
+            runCurrent()
+
+            val expected = (6 until totalNotices).map { index ->
+                friendlyResult(FirmwareCode.Unknown("notice_$index"))
+            }
+            assertEquals(64, received.size)
+            assertEquals(expected, received)
+
+            harness.controller.clear()
+            runCurrent()
+            assertTrue(collectorJob.isCompleted, "notices collector must terminate cleanly after clear()")
         }
     }
 

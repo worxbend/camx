@@ -15,8 +15,10 @@ import dev.camx.remote.app.ui.SIGNAL_FADING_MS
 import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.Reply
+import dev.camx.remote.discovery.BEACON_EXPIRY_MS
 import dev.camx.remote.discovery.Datagram
 import dev.camx.remote.discovery.FoundDevice
+import dev.camx.remote.discovery.MAX_DISCOVERED_DEVICES
 import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.DeviceState
@@ -26,12 +28,12 @@ import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.SPEED_SCALE_MAX
 import dev.camx.remote.protocol.SPEED_SCALE_MIN
 import dev.camx.remote.session.Link
-import dev.camx.remote.session.SessionState
 import dev.camx.remote.session.friendlyResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -60,7 +62,6 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -131,14 +132,14 @@ class CamxViewModelTest {
     ) { harness ->
         assertEquals(
             listOf("ip:192.168.1.10:80", "ip:192.168.1.20:8080"),
-            harness.vm.uiState.value.devices.map { it.key },
+            harness.vm.discoverUiState.value.devices.map { it.key },
         )
 
         harness.saved.addresses.value = listOf("192.168.1.20" to 8080, "10.0.0.5" to 80)
         runCurrent()
         assertEquals(
             listOf("ip:192.168.1.20:8080", "ip:10.0.0.5:80"),
-            harness.vm.uiState.value.devices.map { it.key },
+            harness.vm.discoverUiState.value.devices.map { it.key },
         )
     }
 
@@ -152,17 +153,20 @@ class CamxViewModelTest {
             beacons.emit(Datagram("not-a-beacon".encodeToByteArray(), "192.168.1.99"))
             beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
             runCurrent()
-            assertEquals(listOf("cam-studio"), harness.vm.uiState.value.devices.map { it.name })
+            assertEquals(listOf("cam-studio"), harness.vm.discoverUiState.value.devices.map { it.name })
 
             // After 5 s of silence the expiry loop drops the discovered camera.
             advanceTimeBy(6_000)
-            assertTrue(harness.vm.uiState.value.devices.isEmpty())
+            assertTrue(harness.vm.discoverUiState.value.devices.isEmpty())
 
             harness.vm.stopDiscovery()
             runCurrent()
             beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
             runCurrent()
-            assertTrue(harness.vm.uiState.value.devices.isEmpty(), "stopped discovery must not collect beacons")
+            assertTrue(
+                harness.vm.discoverUiState.value.devices.isEmpty(),
+                "stopped discovery must not collect beacons",
+            )
         }
     }
 
@@ -180,19 +184,19 @@ class CamxViewModelTest {
         runVmTest(beaconProvider = provider) { harness ->
             harness.vm.startDiscovery()
             runCurrent()
-            assertNotNull(harness.vm.uiState.value.discoveryError)
+            assertNotNull(harness.vm.discoverUiState.value.discoveryError)
 
             harness.vm.startDiscovery()
             runCurrent()
-            assertNotNull(harness.vm.uiState.value.discoveryError)
+            assertNotNull(harness.vm.discoverUiState.value.discoveryError)
 
             harness.vm.startDiscovery()
             runCurrent()
-            assertNull(harness.vm.uiState.value.discoveryError)
+            assertNull(harness.vm.discoverUiState.value.discoveryError)
 
             liveBeacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-retry", "192.168.1.41"))
             runCurrent()
-            assertEquals(listOf("cam-retry"), harness.vm.uiState.value.devices.map { it.name })
+            assertEquals(listOf("cam-retry"), harness.vm.discoverUiState.value.devices.map { it.name })
         }
     }
 
@@ -211,16 +215,18 @@ class CamxViewModelTest {
         runCurrent()
 
         assertEquals(listOf("192.168.1.50" to 8080), harness.saved.addresses.value)
-        assertEquals("ip:192.168.1.50:8080", harness.vm.uiState.value.tokenRequest?.key)
+        assertEquals("ip:192.168.1.50:8080", harness.vm.tokenRequest.value?.key)
 
-        val manualDevice = harness.vm.uiState.value.devices.single()
+        val manualItem = harness.vm.discoverUiState.value.devices.single()
+        assertEquals("ip:192.168.1.50:8080", manualItem.key)
+        val manualDevice = FoundDevice.manual("192.168.1.50", 8080)
         harness.tokens.tokens[manualDevice.key] = "saved-token"
         harness.vm.forget(manualDevice)
         runCurrent()
 
         assertTrue(harness.saved.addresses.value.isEmpty())
-        assertTrue(harness.vm.uiState.value.devices.isEmpty())
-        assertNull(harness.vm.uiState.value.tokenRequest)
+        assertTrue(harness.vm.discoverUiState.value.devices.isEmpty())
+        assertNull(harness.vm.tokenRequest.value)
         assertNull(harness.tokens.tokens[manualDevice.key])
 
         // Non-manual devices are ignored by forget().
@@ -261,27 +267,28 @@ class CamxViewModelTest {
             runCurrent()
             gateA.complete("token-a")
             runCurrent()
-            assertEquals(deviceB, harness.vm.uiState.value.activeDevice)
+            assertEquals(deviceB, harness.vm.activeDevice.value)
+            assertEquals(deviceB, harness.vm.remoteRouteState.value?.device)
 
             // Rejects invalid token without closing tokenRequest or saving it.
             harness.vm.requestToken(deviceA)
-            assertEquals(deviceA, harness.vm.uiState.value.tokenRequest)
+            assertEquals(deviceA, harness.vm.tokenRequest.value)
             harness.vm.submitToken(deviceA, "bad token\r\n")
             runCurrent()
-            assertEquals(deviceA, harness.vm.uiState.value.tokenRequest)
+            assertEquals(deviceA, harness.vm.tokenRequest.value)
             assertNull(harness.tokens.tokens[deviceA.key])
             assertTrue(messages.any { it.contains("printable ASCII") })
 
             // Valid token saves, clears dialog, and opens session for deviceA.
             harness.vm.submitToken(deviceA, "valid-token-a")
             runCurrent()
-            assertNull(harness.vm.uiState.value.tokenRequest)
+            assertNull(harness.vm.tokenRequest.value)
             assertEquals("valid-token-a", harness.tokens.tokens[deviceA.key])
-            assertEquals(deviceA, harness.vm.uiState.value.activeDevice)
-            assertEquals(Link.Online, harness.vm.uiState.value.sessionState?.link)
+            assertEquals(deviceA, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
 
             harness.vm.dismissToken()
-            assertNull(harness.vm.uiState.value.tokenRequest)
+            assertNull(harness.vm.tokenRequest.value)
             collector.cancel()
         }
     }
@@ -298,7 +305,7 @@ class CamxViewModelTest {
             runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
 
             // Block the next command (Center) and trigger processLifecycle onStop.
             val centerGate = CompletableDeferred<Reply>()
@@ -317,7 +324,7 @@ class CamxViewModelTest {
             }
             harness.vm.send(Command.Center)
             runCurrent()
-            assertEquals("center", harness.vm.uiState.value.sessionState?.pendingOp)
+            assertEquals("center", harness.vm.activeSession.value?.state?.pendingOp)
 
             harness.lifecycle.moveToStop()
             runCurrent()
@@ -329,10 +336,10 @@ class CamxViewModelTest {
             transport.stopped = false
             harness.lifecycle.moveToStart()
             runCurrent()
-            assertEquals(Link.Online, harness.vm.uiState.value.sessionState?.link)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
 
             // Disconnect cancels in-flight send, issues STOP, and clears UI state.
             val disconnectGate = CompletableDeferred<Reply>()
@@ -356,8 +363,9 @@ class CamxViewModelTest {
 
             assertTrue(disconnectCancelled, "disconnect must cancel in-flight send()")
             assertTrue(transport.stopped, "disconnect while armed must send STOP")
-            assertNull(harness.vm.uiState.value.activeDevice)
-            assertNull(harness.vm.uiState.value.sessionState)
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.activeSession.value)
         }
     }
 
@@ -377,12 +385,12 @@ class CamxViewModelTest {
             // First nudge starts; 300 ms later, user takes over with an active drag -> first nudge must NOT zero it at 700 ms.
             harness.vm.nudge(JogVector(0.5, 0.0))
             advanceTimeBy(300)
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
             harness.vm.jog(JogVector(0.7, 0.0))
             advanceTimeBy(600) // past the original 700 ms nudge deadline
 
             assertTrue(
-                harness.vm.uiState.value.sessionState?.jogActive == true,
+                harness.vm.activeSession.value?.state?.jogActive == true,
                 "cancelled nudge must not zero out an active user drag",
             )
 
@@ -391,17 +399,17 @@ class CamxViewModelTest {
             advanceTimeBy(100)
             transport.moving = false
             advanceTimeBy(200)
-            assertFalse(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertFalse(harness.vm.activeSession.value?.state?.jogActive == true)
 
             harness.vm.nudge(JogVector(0.4, 0.0))
             advanceTimeBy(400)
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
             harness.vm.nudge(JogVector(0.4, 0.0)) // cancels first nudge before its 700 ms zero
             advanceTimeBy(400) // t=800 from first nudge, t=400 from second -> still active
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
 
             advanceTimeBy(400) // past second nudge's 700 ms -> zeroed
-            assertFalse(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertFalse(harness.vm.activeSession.value?.state?.jogActive == true)
         }
     }
 
@@ -431,7 +439,7 @@ class CamxViewModelTest {
             runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
             assertEquals(1, harness.lifecycle.observerCount)
 
             harness.store.clear()
@@ -483,7 +491,7 @@ class CamxViewModelTest {
         ) { harness ->
             harness.vm.connect(device)
             harness.vm.send(Command.Arm)
-            assertEquals("arm", harness.vm.uiState.value.sessionState?.pendingOp)
+            assertEquals("arm", harness.vm.activeSession.value?.state?.pendingOp)
 
             harness.lifecycle.moveToStop()
 
@@ -518,14 +526,15 @@ class CamxViewModelTest {
         ) { harness ->
             harness.vm.connect(device)
             harness.vm.send(Command.Arm)
-            assertEquals("arm", harness.vm.uiState.value.sessionState?.pendingOp)
+            assertEquals("arm", harness.vm.activeSession.value?.state?.pendingOp)
 
             harness.vm.disconnect()
 
             assertTrue(armCancelled, "disconnect must cancel in-flight Arm")
             assertTrue(transport.stopped, "disconnect during in-flight Arm must still send emergency STOP")
-            assertNull(harness.vm.uiState.value.activeDevice)
-            assertNull(harness.vm.uiState.value.sessionState)
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.activeSession.value)
         }
     }
 
@@ -562,7 +571,7 @@ class CamxViewModelTest {
         ) { harness ->
             harness.vm.connect(device)
             harness.vm.send(Command.Arm)
-            assertEquals("arm", harness.vm.uiState.value.sessionState?.pendingOp)
+            assertEquals("arm", harness.vm.activeSession.value?.state?.pendingOp)
 
             harness.store.clear()
 
@@ -654,7 +663,8 @@ class CamxViewModelTest {
             harness.vm.disconnect()
             runCurrent()
             assertEquals(1, stopRequests)
-            assertNull(harness.vm.uiState.value.activeDevice)
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.remoteRouteState.value)
 
             harness.store.clear()
             runCurrent()
@@ -768,11 +778,11 @@ class CamxViewModelTest {
                 val vm = ViewModelProvider(store, factory)[CamxViewModel::class.java]
                 vm.connect(device)
                 withTimeout(5_000L) {
-                    vm.uiState.first { it.sessionState?.link == Link.Online }
+                    vm.activeSession.first { it?.state?.link == Link.Online }
                 }
                 vm.send(Command.Arm)
                 withTimeout(5_000L) {
-                    vm.uiState.first { it.sessionState?.owned == true }
+                    vm.activeSession.first { it?.state?.owned == true }
                 }
                 store.clear()
             }
@@ -817,7 +827,7 @@ class CamxViewModelTest {
             runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
 
             harness.store.clear()
             runCurrent()
@@ -870,25 +880,25 @@ class CamxViewModelTest {
             // connect() with an invalid stored token prompts for token without opening a session.
             harness.vm.connect(discovered)
             runCurrent()
-            assertEquals(discovered, harness.vm.uiState.value.tokenRequest)
-            assertNull(harness.vm.uiState.value.activeDevice)
+            assertEquals(discovered, harness.vm.tokenRequest.value)
+            assertNull(harness.vm.activeDevice.value)
             harness.vm.dismissToken()
 
             // connect() failing tokenRepository.get emits read failure and prompts for token.
             harness.tokens.failNextGet = IOException("read error")
             harness.vm.connect(discovered)
             runCurrent()
-            assertEquals(discovered, harness.vm.uiState.value.tokenRequest)
-            assertNull(harness.vm.uiState.value.activeDevice)
+            assertEquals(discovered, harness.vm.tokenRequest.value)
+            assertNull(harness.vm.activeDevice.value)
             assertTrue(messages.any { it == "Could not read saved API token." })
 
             // submitToken() failing tokenRepository.put emits save failure but still opens the session.
             harness.tokens.failNextPut = IOException("encrypt error")
             harness.vm.submitToken(discovered, "fresh-valid-token")
             runCurrent()
-            assertNull(harness.vm.uiState.value.tokenRequest)
-            assertEquals(discovered, harness.vm.uiState.value.activeDevice)
-            assertEquals(Link.Online, harness.vm.uiState.value.sessionState?.link)
+            assertNull(harness.vm.tokenRequest.value)
+            assertEquals(discovered, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
             assertTrue(messages.any { it == "Could not save API token on this device." })
 
             collector.cancel()
@@ -916,14 +926,14 @@ class CamxViewModelTest {
                 }
             }
             runCurrent()
-            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.uiState.value.devices.map { it.key })
+            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.discoverUiState.value.devices.map { it.key })
 
             failGate.complete(Unit)
             runCurrent()
             assertEquals(listOf("Could not load saved cameras."), messages)
             assertEquals(
                 listOf("ip:192.168.1.10:80"),
-                harness.vm.uiState.value.devices.map { it.key },
+                harness.vm.discoverUiState.value.devices.map { it.key },
                 "IOException on savedCameras.addresses must not wipe already hydrated devices",
             )
             collector.cancel()
@@ -963,20 +973,20 @@ class CamxViewModelTest {
             runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
 
             harness.vm.connect(deviceB)
             runCurrent()
             assertTrue(stopStartedA, "switching away from armed device A must issue emergency STOP on A")
-            assertEquals(deviceB, harness.vm.uiState.value.activeDevice)
-            assertEquals(Link.Online, harness.vm.uiState.value.sessionState?.link)
-            assertFalse(harness.vm.uiState.value.sessionState?.owned == true)
+            assertEquals(deviceB, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
+            assertFalse(harness.vm.activeSession.value?.state?.owned == true)
 
             // Late failure on detached session A must not leak notices or overwrite device B's state.
             stopGateA.complete(Reply.Timeout)
             runCurrent()
-            assertEquals(deviceB, harness.vm.uiState.value.activeDevice)
-            assertEquals(Link.Online, harness.vm.uiState.value.sessionState?.link)
+            assertEquals(deviceB, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
             assertTrue(messages.isEmpty(), "detached session A notices must not forward to effects")
             collector.cancel()
         }
@@ -1038,7 +1048,7 @@ class CamxViewModelTest {
 
             harness.vm.nudge(JogVector(0.5, 0.0))
             advanceTimeBy(200)
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
             assertTrue(jogBodies.isNotEmpty())
 
             harness.vm.stop()
@@ -1069,7 +1079,7 @@ class CamxViewModelTest {
             runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
 
             val emissionsAfterArm = routeEmissions.size
             val seqAfterArm = transport.seq
@@ -1196,7 +1206,7 @@ class CamxViewModelTest {
             override suspend fun remove(host: String, port: Int) = Unit
         }
         runVmTest(savedCamerasOverride = recoveringSaved) { harness ->
-            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.uiState.value.devices.map { it.key })
+            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.discoverUiState.value.devices.map { it.key })
 
             failGate.complete(Unit)
             runCurrent()
@@ -1207,7 +1217,7 @@ class CamxViewModelTest {
             assertEquals(2, subscriptions)
             assertEquals(
                 listOf("ip:192.168.1.10:80", "ip:192.168.1.20:8080"),
-                harness.vm.uiState.value.devices.map { it.key },
+                harness.vm.discoverUiState.value.devices.map { it.key },
             )
         }
     }
@@ -1250,7 +1260,8 @@ class CamxViewModelTest {
             runCurrent()
             assertTrue(transport.stopped, "forgetting an armed active camera must send emergency STOP")
             assertNull(harness.vm.activeDevice.value)
-            assertNull(harness.vm.uiState.value.activeDevice)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.activeSession.value)
             assertTrue(harness.saved.addresses.value.isEmpty())
             assertNull(harness.tokens.tokens[manualActive.key])
         }
@@ -1463,10 +1474,6 @@ class CamxViewModelTest {
             assertEquals(
                 listOf("ip:192.168.1.10:80", "ip:192.168.1.30:8080"),
                 harness.vm.discoverUiState.value.devices.map { it.key },
-            )
-            assertEquals(
-                listOf("ip:192.168.1.10:80", "ip:192.168.1.30:8080"),
-                harness.vm.uiState.value.devices.map { it.key },
             )
         }
     }
@@ -1716,23 +1723,23 @@ class CamxViewModelTest {
             harness.vm.onRemoteAction(RemoteAction.SetSpeed(0.5))
             runCurrent()
             assertTrue(sentBodies.any { it.contains("\"reference\"") })
-            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
             assertTrue(sentBodies.any { it.contains("\"center\"") })
             assertTrue(sentBodies.any { it.contains("\"motion\"") })
 
             harness.vm.onRemoteAction(RemoteAction.Jog(JogVector(0.5, 0.0)))
             advanceTimeBy(200)
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
 
             harness.vm.onRemoteAction(RemoteAction.Jog(JogVector.Zero))
             advanceTimeBy(100)
             transport.moving = false
             advanceTimeBy(200)
-            assertFalse(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertFalse(harness.vm.activeSession.value?.state?.jogActive == true)
 
             harness.vm.onRemoteAction(RemoteAction.Nudge(JogVector(-0.5, 0.0)))
             advanceTimeBy(400)
-            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
             assertTrue(sentBodies.any { it.contains("-0.5") })
 
             harness.vm.onRemoteAction(RemoteAction.Stop)
@@ -1770,7 +1777,7 @@ class CamxViewModelTest {
             runCurrent()
             sentBodies.clear()
 
-            // Invalid coordinates, speed bounds, preset slots/names, and UI-only actions must not dispatch.
+            // Invalid coordinates, speed bounds, and preset slots/names must not dispatch.
             harness.vm.onRemoteAction(RemoteAction.SetReference(Double.NaN, 0.0))
             harness.vm.onRemoteAction(RemoteAction.SetReference(0.0, Double.POSITIVE_INFINITY))
             harness.vm.onRemoteAction(RemoteAction.SetSpeed(Double.NaN))
@@ -1783,10 +1790,8 @@ class CamxViewModelTest {
             harness.vm.onRemoteAction(RemoteAction.SavePreset(0, "bad\nname"))
             harness.vm.onRemoteAction(RemoteAction.ClearPreset(-1))
             harness.vm.onRemoteAction(RemoteAction.ClearPreset(PRESET_SLOTS))
-            harness.vm.onRemoteAction(RemoteAction.OpenReference)
-            harness.vm.onRemoteAction(RemoteAction.EditPreset(0))
             runCurrent()
-            assertTrue(sentBodies.isEmpty(), "invalid inputs and UI-only actions must not send commands")
+            assertTrue(sentBodies.isEmpty(), "invalid inputs must not send commands")
 
             harness.vm.onRemoteAction(RemoteAction.RecallPreset(0))
             harness.vm.onRemoteAction(RemoteAction.SavePreset(1, "Wide"))
@@ -1799,13 +1804,184 @@ class CamxViewModelTest {
     }
 
     @Test
-    fun camxUiStateRejectsMismatchedActiveDeviceAndSessionState() {
-        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
-        assertFailsWith<IllegalArgumentException> {
-            CamxUiState(activeDevice = device, sessionState = null)
+    fun discoverySocketErrorStillFadesAndExpiresPreviouslyDiscoveredCameras() {
+        val errorGate = CompletableDeferred<Unit>()
+        val failingStream: () -> Flow<Datagram> = {
+            flow {
+                emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+                errorGate.await()
+                throw IOException("network interface lost")
+            }
         }
-        assertFailsWith<IllegalArgumentException> {
-            CamxUiState(activeDevice = null, sessionState = SessionState())
+        runVmTest(
+            initialSaved = listOf("192.168.1.10" to 80),
+            beaconProvider = failingStream,
+        ) { harness ->
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(
+                listOf("a1b2c3d4e5f6", "ip:192.168.1.10:80"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+            )
+            assertFalse(harness.vm.discoverUiState.value.devices.first().isFading)
+
+            // Socket fails 1 s after initial beacon: error banner appears, camera stays Live briefly.
+            advanceTimeBy(1_000L)
+            errorGate.complete(Unit)
+            runCurrent()
+            assertNotNull(harness.vm.discoverUiState.value.discoveryError)
+            assertFalse(harness.vm.discoverUiState.value.devices.first { it.key == "a1b2c3d4e5f6" }.isFading)
+
+            // Crossing SIGNAL_FADING_MS flips the previously discovered camera to fading despite socket failure.
+            advanceTimeBy(SIGNAL_FADING_MS - 1_000L)
+            runCurrent()
+            assertTrue(harness.vm.discoverUiState.value.devices.first { it.key == "a1b2c3d4e5f6" }.isFading)
+
+            // Crossing BEACON_EXPIRY_MS expires the discovered camera while retaining manual cameras.
+            advanceTimeBy(BEACON_EXPIRY_MS - SIGNAL_FADING_MS + 1_000L)
+            runCurrent()
+            assertEquals(
+                listOf("ip:192.168.1.10:80"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+            )
+            assertNotNull(harness.vm.discoverUiState.value.discoveryError)
+        }
+    }
+
+    @Test
+    fun discoveryBuffersBurstUpToMaxDiscoveredDevicesWithoutDropping() {
+        val burstProvider: () -> Flow<Datagram> = {
+            flow {
+                for (index in 0 until MAX_DISCOVERED_DEVICES) {
+                    val id = index.toString(16).padStart(12, '0')
+                    emit(sampleBeacon(id, "cam-$index", "192.168.1.${10 + index}"))
+                }
+            }
+        }
+        runVmTest(beaconProvider = burstProvider) { harness ->
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(
+                MAX_DISCOVERED_DEVICES,
+                harness.vm.discoverUiState.value.devices.size,
+                "beacon buffer must retain a full $MAX_DISCOVERED_DEVICES-camera burst without dropping",
+            )
+        }
+    }
+
+    @Test
+    fun sendCommandStopThroughViewModelDispatchesEmergencyStop() {
+        val transport = ScriptedTransport()
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            harness.vm.connect(device)
+            runCurrent()
+            harness.vm.send(Command.Arm)
+            runCurrent()
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
+
+            harness.vm.send(Command.Stop)
+            runCurrent()
+            assertTrue(transport.stopped, "send(Command.Stop) must dispatch emergency STOP instead of throwing")
+        }
+    }
+
+    @Test
+    fun connectAndSubmitTokenStopActiveDiscoveryCollector() {
+        val beacons = MutableSharedFlow<Datagram>()
+        var activeCollectors = 0
+        val deviceA = FoundDevice("aaaaaaaaaaaa", "cam-a", "192.168.1.10", 80, "1.3.0", 0L)
+        val deviceB = FoundDevice("bbbbbbbbbbbb", "cam-b", "192.168.1.20", 80, "1.3.0", 0L)
+
+        runVmTest(
+            initialTokens = mapOf(deviceA.key to "token-a"),
+            beaconProvider = {
+                flow {
+                    activeCollectors++
+                    try {
+                        beacons.collect { emit(it) }
+                    } finally {
+                        activeCollectors--
+                    }
+                }
+            },
+        ) { harness ->
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(1, activeCollectors)
+
+            beacons.emit(sampleBeacon(deviceA.key, deviceA.name, deviceA.host))
+            runCurrent()
+            assertEquals(listOf(deviceA.key), harness.vm.discoverUiState.value.devices.map { it.key })
+
+            // Opening a session via connect() must stop the active discovery collector.
+            harness.vm.connect(deviceA)
+            runCurrent()
+            assertEquals(deviceA, harness.vm.activeDevice.value)
+            assertEquals(0, activeCollectors, "connect() opening a session must stop active discovery")
+
+            beacons.emit(sampleBeacon("cccccccccccc", "cam-ignored-1", "192.168.1.30"))
+            runCurrent()
+            assertEquals(listOf(deviceA.key), harness.vm.discoverUiState.value.devices.map { it.key })
+
+            // Restart discovery after disconnecting, then open via submitToken().
+            harness.vm.disconnect()
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(1, activeCollectors)
+
+            harness.vm.submitToken(deviceB, "token-b")
+            runCurrent()
+            assertEquals(deviceB, harness.vm.activeDevice.value)
+            assertEquals(0, activeCollectors, "submitToken() opening a session must stop active discovery")
+
+            beacons.emit(sampleBeacon("dddddddddddd", "cam-ignored-2", "192.168.1.40"))
+            runCurrent()
+            assertEquals(listOf(deviceA.key), harness.vm.discoverUiState.value.devices.map { it.key })
+        }
+    }
+
+    @Test
+    fun forgetDuringSuspendedSubmitTokenPreventsSessionOpenAndRemovesCameraAndToken() {
+        val manual = FoundDevice.manual("192.168.1.50", 8080)
+        val putGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        runVmTest(initialSaved = listOf("192.168.1.50" to 8080)) { harness ->
+            harness.tokens.deferredPut[manual.key] = putGate
+            harness.tokens.onPut = { events += "token-put" }
+            harness.saved.onRemove = { events += "saved-remove" }
+            harness.tokens.onRemove = { events += "token-remove" }
+
+            // submitToken() acquires storageMutex and suspends inside tokenRepository.put.
+            harness.vm.submitToken(manual, "fresh-manual-token")
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            // forget() arrives while put() is in flight: cancels connect and queues behind storageMutex.
+            harness.vm.forget(manual)
+            runCurrent()
+            assertEquals(
+                listOf("192.168.1.50" to 8080),
+                harness.saved.addresses.value,
+                "forget() must wait for storageMutex while submitToken's put() finishes",
+            )
+
+            // Once put() completes and releases storageMutex, ensureActive() prevents session open
+            // and forget() removes both the saved camera and the newly written token.
+            putGate.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf("token-put", "saved-remove", "token-remove"), events)
+            assertNull(harness.vm.activeDevice.value, "cancelled submitToken must not open a session")
+            assertNull(harness.vm.activeSession.value)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.tokenRequest.value)
+            assertTrue(harness.saved.addresses.value.isEmpty(), "saved camera must be removed")
+            assertNull(harness.tokens.tokens[manual.key], "newly written token must be removed by forget()")
         }
     }
 
@@ -1825,6 +2001,7 @@ private class FakeTokenRepository(
     val tokens: MutableMap<String, String> = mutableMapOf(),
 ) : TokenRepository {
     val deferredGet = mutableMapOf<String, CompletableDeferred<String?>>()
+    val deferredPut = mutableMapOf<String, CompletableDeferred<Unit>>()
     var failNextGet: IOException? = null
     var failNextPut: IOException? = null
     var failNextRemove: IOException? = null
@@ -1844,6 +2021,9 @@ private class FakeTokenRepository(
         failNextPut?.let {
             failNextPut = null
             throw it
+        }
+        deferredPut.remove(deviceKey)?.let { gate ->
+            withContext(NonCancellable) { gate.await() }
         }
         onPut?.invoke()
         tokens[deviceKey] = token

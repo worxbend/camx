@@ -45,6 +45,12 @@ class RemoteUiModelTest {
         speedScale: Double = 1.0,
         panDegrees: Double = 15.0,
         tiltDegrees: Double = -5.0,
+        panTarget: Double = 0.0,
+        tiltTarget: Double = 0.0,
+        panMin: Double = -170.0,
+        panMax: Double = 170.0,
+        tiltMin: Double = -30.0,
+        tiltMax: Double = 50.0,
         panSpeed: Double = 60.0,
         tiltSpeed: Double = 40.0,
         lastPose: Pose = Pose(),
@@ -64,8 +70,8 @@ class RemoteUiModelTest {
         eta = eta,
         motion = MotionScales(speed = speedScale),
         axes = listOf(
-            Axis(degrees = panDegrees, minimum = -170.0, maximum = 170.0, speed = panSpeed),
-            Axis(degrees = tiltDegrees, minimum = -30.0, maximum = 50.0, speed = tiltSpeed),
+            Axis(degrees = panDegrees, target = panTarget, minimum = panMin, maximum = panMax, speed = panSpeed),
+            Axis(degrees = tiltDegrees, target = tiltTarget, minimum = tiltMin, maximum = tiltMax, speed = tiltSpeed),
         ),
         lastPose = lastPose,
         presets = presets,
@@ -283,21 +289,108 @@ class RemoteUiModelTest {
 
         val referenceDialog = assertNotNull(route1.referenceDialog)
         assertEquals(pose, referenceDialog.lastPose)
-        assertEquals(15.0, referenceDialog.panAxis.degrees)
-        assertEquals(-5.0, referenceDialog.tiltAxis.degrees)
+        assertEquals(AxisLimits(minimum = -170.0, maximum = 170.0), referenceDialog.panLimits)
+        assertEquals(AxisLimits(minimum = -30.0, maximum = 50.0), referenceDialog.tiltLimits)
 
         val movedRoute = toRemoteRouteState(
             sampleDevice,
             SessionState(
                 link = Link.Online,
                 owned = true,
-                device = deviceState(seq = 12L, armed = true, referenced = true, panDegrees = 20.0, lastPose = pose),
+                device = deviceState(
+                    seq = 12L,
+                    armed = true,
+                    referenced = true,
+                    panDegrees = 20.0,
+                    tiltDegrees = 10.0,
+                    panSpeed = 80.0,
+                    tiltSpeed = 50.0,
+                    lastPose = pose,
+                ),
             ),
         )
         assertNotEquals(route1, movedRoute)
+        assertEquals(route1.referenceDialog, movedRoute.referenceDialog)
+
+        // When unreferenced, raw Axis angle changes must not invalidate RemoteRouteState.
+        val unreferenced1 = toRemoteRouteState(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(seq = 1L, referenced = false, panDegrees = 1.0, tiltDegrees = 2.0, lastPose = pose),
+            ),
+        )
+        val unreferenced2 = toRemoteRouteState(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(seq = 2L, referenced = false, panDegrees = 45.0, tiltDegrees = -12.0, lastPose = pose),
+            ),
+        )
+        assertEquals(unreferenced1, unreferenced2)
+        assertEquals(unreferenced1.hashCode(), unreferenced2.hashCode())
 
         val connectingRoute = toRemoteRouteState(sampleDevice, SessionState(link = Link.Connecting))
         assertNull(connectingRoute.referenceDialog)
+    }
+
+    @Test
+    fun referenceDialogAxisLimitsStayStructurallyEqualWhenDegreesAndTargetChange() {
+        val pose = Pose(valid = true, pan = 12.0, tilt = -4.0)
+        val initial = toRemoteRouteState(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(
+                    referenced = true,
+                    panDegrees = 5.0,
+                    panTarget = 10.0,
+                    tiltDegrees = -2.0,
+                    tiltTarget = 4.0,
+                    lastPose = pose,
+                ),
+            ),
+        )
+        val movedWithNewTargets = toRemoteRouteState(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(
+                    referenced = true,
+                    panDegrees = -45.0,
+                    panTarget = 90.0,
+                    tiltDegrees = 25.0,
+                    tiltTarget = -15.0,
+                    lastPose = pose,
+                ),
+            ),
+        )
+        val changedLimits = toRemoteRouteState(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(
+                    referenced = true,
+                    panDegrees = 5.0,
+                    panTarget = 10.0,
+                    panMin = -160.0,
+                    panMax = 160.0,
+                    tiltDegrees = -2.0,
+                    tiltTarget = 4.0,
+                    lastPose = pose,
+                ),
+            ),
+        )
+
+        val initialDialog = assertNotNull(initial.referenceDialog)
+        val movedDialog = assertNotNull(movedWithNewTargets.referenceDialog)
+        val changedLimitsDialog = assertNotNull(changedLimits.referenceDialog)
+        assertEquals(initialDialog, movedDialog)
+        assertEquals(initialDialog.hashCode(), movedDialog.hashCode())
+        assertEquals(initialDialog.panLimits, movedDialog.panLimits)
+        assertEquals(initialDialog.tiltLimits, movedDialog.tiltLimits)
+        assertNotEquals(initialDialog, changedLimitsDialog)
+        assertNotEquals(initialDialog.panLimits, changedLimitsDialog.panLimits)
     }
 
     @Test
@@ -419,6 +512,30 @@ class RemoteUiModelTest {
         val positiveRange = computeDialFractions(degrees = null, min = 10.0, max = 50.0)
         assertEquals(0f, positiveRange.zero)
         assertEquals(0f, positiveRange.current)
+
+        val negativeRangeNull = computeDialFractions(degrees = null, min = -50.0, max = -10.0)
+        assertEquals(1f, negativeRangeNull.zero)
+        assertEquals(1f, negativeRangeNull.current)
+
+        val negativeRangeMid = computeDialFractions(degrees = -30.0, min = -50.0, max = -10.0)
+        assertEquals(0.5f, negativeRangeMid.current)
+        assertEquals(1f, negativeRangeMid.zero)
+
+        val belowMin = computeDialFractions(degrees = -200.0, min = -170.0, max = 170.0)
+        assertEquals(0f, belowMin.current)
+        assertEquals(0.5f, belowMin.zero)
+
+        val aboveMax = computeDialFractions(degrees = 200.0, min = -170.0, max = 170.0)
+        assertEquals(1f, aboveMax.current)
+        assertEquals(0.5f, aboveMax.zero)
+
+        val finiteSpanOverflow = computeDialFractions(degrees = 0.0, min = -1e308, max = 1e308)
+        assertEquals(0.5f, finiteSpanOverflow.current)
+        assertEquals(0.5f, finiteSpanOverflow.zero)
+
+        val infiniteBounds = computeDialFractions(degrees = 0.0, min = Double.NEGATIVE_INFINITY, max = Double.POSITIVE_INFINITY)
+        assertEquals(0.5f, infiniteBounds.current)
+        assertEquals(0.5f, infiniteBounds.zero)
 
         val equalBounds = computeDialFractions(degrees = 10.0, min = 10.0, max = 10.0)
         assertEquals(0.5f, equalBounds.current)

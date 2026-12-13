@@ -3,7 +3,8 @@ package dev.camx.remote.app.ui
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
@@ -27,9 +28,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -42,7 +45,6 @@ import dev.camx.remote.client.API_TOKEN_MAX_BYTES
 import dev.camx.remote.client.isValidApiToken
 import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
 import dev.camx.remote.discovery.FoundDevice
-import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.PRESET_NAME_MAX
 import dev.camx.remote.protocol.Pose
 import dev.camx.remote.protocol.Preset
@@ -105,8 +107,8 @@ fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -
 /** Reference: the user aligns the head by hand, then confirms the angles it really points at. */
 @Composable
 fun ReferenceDialog(
-    panAxis: Axis,
-    tiltAxis: Axis,
+    panLimits: AxisLimits,
+    tiltLimits: AxisLimits,
     lastPose: Pose,
     onDismiss: () -> Unit,
     onConfirm: (Double, Double) -> Unit,
@@ -114,8 +116,8 @@ fun ReferenceDialog(
 ) {
     var pan by rememberSaveable { mutableStateOf("0") }
     var tilt by rememberSaveable { mutableStateOf("0") }
-    val panValue = parseAngleInRange(pan, panAxis.minimum, panAxis.maximum)
-    val tiltValue = parseAngleInRange(tilt, tiltAxis.minimum, tiltAxis.maximum)
+    val panValue = parseAngleInRange(pan, panLimits.minimum, panLimits.maximum)
+    val tiltValue = parseAngleInRange(tilt, tiltLimits.minimum, tiltLimits.maximum)
     val canConfirm = canReference && panValue != null && tiltValue != null
     val submitReference = {
         if (canReference && panValue != null && tiltValue != null) {
@@ -140,6 +142,7 @@ fun ReferenceDialog(
                         text = "Reference is unavailable while the motors are armed or the camera is offline.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive },
                     )
                 }
                 if (lastPose.valid) {
@@ -158,7 +161,7 @@ fun ReferenceDialog(
                 AngleField(
                     label = "Pan °",
                     value = pan,
-                    axis = panAxis,
+                    limits = panLimits,
                     onChange = { pan = it },
                     imeAction = ImeAction.Next,
                     modifier = Modifier.fillMaxWidth(),
@@ -166,7 +169,7 @@ fun ReferenceDialog(
                 AngleField(
                     label = "Tilt °",
                     value = tilt,
-                    axis = tiltAxis,
+                    limits = tiltLimits,
                     onChange = { tilt = it },
                     imeAction = ImeAction.Done,
                     keyboardActions = KeyboardActions(onDone = { submitReference() }),
@@ -189,14 +192,14 @@ fun ReferenceDialog(
 private fun AngleField(
     label: String,
     value: String,
-    axis: Axis,
+    limits: AxisLimits,
     onChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     imeAction: ImeAction = ImeAction.Done,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
-    val valid = parseAngleInRange(value, axis.minimum, axis.maximum) != null
-    val rangeText = "${formatDegrees(axis.minimum, 0)} … ${formatDegrees(axis.maximum, 0)}"
+    val valid = parseAngleInRange(value, limits.minimum, limits.maximum) != null
+    val rangeText = "${formatDegrees(limits.minimum, 0)} … ${formatDegrees(limits.maximum, 0)}"
     val errorText = "Enter a number from $rangeText"
 
     OutlinedTextField(
@@ -232,14 +235,14 @@ private fun AngleField(
     )
 }
 
-private data class PresetDialogPolicy(
+internal data class PresetDialogPolicy(
     val guidance: String,
     val textFieldEnabled: Boolean,
     val canSave: Boolean,
     val canClear: Boolean,
 )
 
-private fun PresetEditAvailability.toDialogPolicy(): PresetDialogPolicy = when (this) {
+internal fun PresetEditAvailability.toDialogPolicy(): PresetDialogPolicy = when (this) {
     PresetEditAvailability.Connecting -> PresetDialogPolicy(
         guidance = "Connecting to the camera…",
         textFieldEnabled = false,
@@ -273,6 +276,7 @@ private fun PresetEditAvailability.toDialogPolicy(): PresetDialogPolicy = when (
 }
 
 /** Long-press on a preset: save the present pose under a name, or clear the slot. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PresetDialog(
     slot: Int,
@@ -288,6 +292,14 @@ internal fun PresetDialog(
     val saveEnabled = policy.canSave && nameOk
     val helperText = "Up to $PRESET_NAME_MAX characters, no quotes or backslashes"
     val errorText = "Use up to $PRESET_NAME_MAX printable ASCII characters without quotes or backslashes."
+    val guidanceLiveRegion = if (
+        availability == PresetEditAvailability.Offline ||
+        availability == PresetEditAvailability.UnsupportedFirmware
+    ) {
+        LiveRegionMode.Assertive
+    } else {
+        LiveRegionMode.Polite
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -297,7 +309,10 @@ internal fun PresetDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(policy.guidance)
+                Text(
+                    text = policy.guidance,
+                    modifier = Modifier.semantics { liveRegion = guidanceLiveRegion },
+                )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it.take(PRESET_NAME_MAX) },
@@ -324,7 +339,10 @@ internal fun PresetDialog(
             }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 if (preset.valid && policy.canClear) {
                     TextButton(
                         onClick = onClear,
@@ -395,8 +413,8 @@ private fun ReferenceDialogPreview() {
     CamxTheme {
         Surface {
             ReferenceDialog(
-                panAxis = Axis(degrees = 12.5, minimum = -170.0, maximum = 170.0, speed = 60.0),
-                tiltAxis = Axis(degrees = -4.0, minimum = -30.0, maximum = 50.0, speed = 40.0),
+                panLimits = AxisLimits(minimum = -170.0, maximum = 170.0),
+                tiltLimits = AxisLimits(minimum = -30.0, maximum = 50.0),
                 lastPose = Pose(valid = true, pan = 12.5, tilt = -4.0),
                 onDismiss = {},
                 onConfirm = { _, _ -> },

@@ -146,3 +146,29 @@ private fun RemoteWideLandscapePreview() {
         ),
     )
 }
+
+@Preview(name = "Remote Tall Wide Tablet", showBackground = true, widthDp = 840, heightDp = 760)
+@Composable
+private fun RemoteTallWideTabletPreview() {
+    RemotePreviewHost(
+        darkTheme = true,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true),
+        ),
+    )
+}
+
+@Preview(name = "Remote Large Font", showBackground = true, fontScale = 1.5f)
+@Composable
+private fun RemoteLargeFontPreview() {
+    RemotePreviewHost(
+        darkTheme = false,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true),
+        ),
+    )
+}

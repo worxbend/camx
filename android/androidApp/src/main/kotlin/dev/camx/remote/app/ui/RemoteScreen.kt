@@ -40,17 +40,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
-import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -67,60 +64,70 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.protocol.JogVector
-import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.Preset
-import dev.camx.remote.protocol.SPEED_SCALE_MAX
-import dev.camx.remote.protocol.SPEED_SCALE_MIN
-import dev.camx.remote.protocol.SPEED_SCALE_STEP
-import kotlinx.coroutines.delay
-import kotlin.math.roundToInt
+import dev.camx.remote.protocol.isValidPresetSlot
 
 private val WIDE_LAYOUT_MIN_WIDTH = 600.dp
-private val TALL_WIDE_MIN_HEIGHT = 580.dp
+private val TALL_WIDE_MIN_WIDTH = 720.dp
+private val TALL_WIDE_MIN_HEIGHT = 680.dp
 private val MAX_JOG_PAD_SIZE = 340.dp
 private val PROGRESS_BAR_HEIGHT = 2.dp
 private val TightPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-private const val LARGE_FONT_SCALE_THRESHOLD = 1.3f
-
-private val SPEED_RANGE = SPEED_SCALE_MIN.toFloat()..SPEED_SCALE_MAX.toFloat()
-private val SPEED_STEPS_PER_UNIT = (1.0 / SPEED_SCALE_STEP).roundToInt()
-private val SPEED_SLIDER_STEPS =
-    (((SPEED_SCALE_MAX - SPEED_SCALE_MIN) / SPEED_SCALE_STEP).roundToInt() - 1).coerceAtLeast(0)
 
 private const val DIALOG_TAG_REFERENCE = "reference"
 private const val DIALOG_TAG_PRESET = "preset"
 
 @Immutable
-internal sealed interface RemoteAction {
+internal data class RemoteLayoutSpec(
+    val isWide: Boolean,
+    val readoutInLeftPane: Boolean,
+)
+
+internal fun resolveRemoteLayout(
+    widthDp: Dp,
+    heightDp: Dp,
+    fontScale: Float,
+): RemoteLayoutSpec {
+    val isWide = widthDp.value.isFinite() && widthDp >= WIDE_LAYOUT_MIN_WIDTH
+    // Keep the readout in the scrollable right pane unless the left pane is large enough not to crush JogPad.
+    val readoutInLeftPane = isWide &&
+        widthDp >= TALL_WIDE_MIN_WIDTH &&
+        heightDp.value.isFinite() &&
+        heightDp >= TALL_WIDE_MIN_HEIGHT &&
+        fontScale.isFinite() &&
+        fontScale < LARGE_FONT_SCALE_THRESHOLD
+    return RemoteLayoutSpec(
+        isWide = isWide,
+        readoutInLeftPane = readoutInLeftPane,
+    )
+}
+
+@Immutable
+internal sealed interface RemoteContentAction {
+    data object OpenReference : RemoteContentAction
+    data class EditPreset(val slot: Int) : RemoteContentAction
+}
+
+@Immutable
+internal sealed interface RemoteAction : RemoteContentAction {
     data object Disconnect : RemoteAction
     data object RequestToken : RemoteAction
     data object Arm : RemoteAction
     data object Disarm : RemoteAction
-    data object OpenReference : RemoteAction
     data class SetReference(val pan: Double, val tilt: Double) : RemoteAction
     data object Center : RemoteAction
     data class SetSpeed(val speed: Double) : RemoteAction
     data class RecallPreset(val slot: Int) : RemoteAction
-    data class EditPreset(val slot: Int) : RemoteAction
     data class SavePreset(val slot: Int, val name: String) : RemoteAction
     data class ClearPreset(val slot: Int) : RemoteAction
     data object Stop : RemoteAction
     data class Jog(val vector: JogVector) : RemoteAction
     data class Nudge(val vector: JogVector) : RemoteAction
 }
-
-internal sealed interface SpeedOverride {
-    data object None : SpeedOverride
-    data class Dragging(val value: Float) : SpeedOverride
-    data class Pending(val scale: Double, val requestId: Long) : SpeedOverride
-}
-
-private class RequestIdCounter(var next: Long = 1L)
 
 internal sealed interface RemoteDialog {
     data object Reference : RemoteDialog
@@ -139,7 +146,7 @@ internal val RemoteDialogSaver = listSaver<RemoteDialog?, Any>(
         when (saved.firstOrNull()) {
             DIALOG_TAG_REFERENCE -> RemoteDialog.Reference
             DIALOG_TAG_PRESET -> (saved.getOrNull(1) as? Int)
-                ?.takeIf { it in 0 until PRESET_SLOTS }
+                ?.takeIf(::isValidPresetSlot)
                 ?.let(RemoteDialog::Preset)
             else -> null
         }
@@ -155,12 +162,13 @@ internal fun RemoteScreen(
     isActive: Boolean = true,
 ) {
     val uiModel = routeState.uiModel
-    var activeDialog by rememberSaveable(routeState.device.key, stateSaver = RemoteDialogSaver) {
+    // Keying on isActive synchronously clears modal state on exit transitions without a coroutine effect.
+    var activeDialog by rememberSaveable(
+        routeState.device.key,
+        isActive,
+        stateSaver = RemoteDialogSaver,
+    ) {
         mutableStateOf<RemoteDialog?>(null)
-    }
-
-    LaunchedEffect(isActive) {
-        if (!isActive) activeDialog = null
     }
 
     RemoteContent(
@@ -169,9 +177,9 @@ internal fun RemoteScreen(
         onAction = { action ->
             if (!isActive) return@RemoteContent
             when (action) {
-                RemoteAction.OpenReference -> activeDialog = RemoteDialog.Reference
-                is RemoteAction.EditPreset -> activeDialog = RemoteDialog.Preset(action.slot)
-                else -> onAction(action)
+                RemoteContentAction.OpenReference -> activeDialog = RemoteDialog.Reference
+                is RemoteContentAction.EditPreset -> activeDialog = RemoteDialog.Preset(action.slot)
+                is RemoteAction -> onAction(action)
             }
         },
     )
@@ -181,8 +189,8 @@ internal fun RemoteScreen(
         null -> Unit
         RemoteDialog.Reference -> routeState.referenceDialog?.let { reference ->
             ReferenceDialog(
-                panAxis = reference.panAxis,
-                tiltAxis = reference.tiltAxis,
+                panLimits = reference.panLimits,
+                tiltLimits = reference.tiltLimits,
                 lastPose = reference.lastPose,
                 canReference = uiModel.controls.canReference,
                 onDismiss = { activeDialog = null },
@@ -217,14 +225,22 @@ internal fun RemoteScreen(
 internal fun RemoteContent(
     uiModel: RemoteUiModel,
     snackbarHostState: SnackbarHostState?,
-    onAction: (RemoteAction) -> Unit,
+    onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // Read container dimensions directly instead of BoxWithConstraints to avoid extra subcomposition.
     val containerSize = LocalWindowInfo.current.containerSize
     val density = LocalDensity.current
-    val isWideLayout = with(density) { containerSize.width.toDp() >= WIDE_LAYOUT_MIN_WIDTH }
-    val showReadoutInLeftPane = with(density) { containerSize.height.toDp() >= TALL_WIDE_MIN_HEIGHT }
+    val layout = with(density) {
+        resolveRemoteLayout(
+            widthDp = containerSize.width.toDp(),
+            heightDp = containerSize.height.toDp(),
+            fontScale = fontScale,
+        )
+    }
+    // Hoist narrow slices so telemetry updates do not invalidate Scaffold's topBar/bottomBar slots.
+    val topBarState = uiModel.topBar
+    val isWideLayout = layout.isWide
 
     Scaffold(
         modifier = modifier,
@@ -237,7 +253,7 @@ internal fun RemoteContent(
         },
         topBar = {
             RemoteTopBar(
-                state = uiModel.topBar,
+                state = topBarState,
                 onDisconnect = { onAction(RemoteAction.Disconnect) },
             )
         },
@@ -250,7 +266,7 @@ internal fun RemoteContent(
         if (isWideLayout) {
             WideRemoteBody(
                 uiModel = uiModel,
-                showReadoutInLeftPane = showReadoutInLeftPane,
+                showReadoutInLeftPane = layout.readoutInLeftPane,
                 onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
@@ -271,9 +287,10 @@ internal fun RemoteContent(
 @Composable
 private fun CompactRemoteBody(
     uiModel: RemoteUiModel,
-    onAction: (RemoteAction) -> Unit,
+    onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val jogPadState = uiModel.jogPad
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
@@ -281,28 +298,21 @@ private fun CompactRemoteBody(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (uiModel.showUnauthorizedBanner) {
-            UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
-        }
-        StatusRow(state = uiModel.statusRow)
-        ReadoutCard(state = uiModel.readout)
-        JogPad(
-            enabled = uiModel.jogPad.canJog,
-            disabledHint = uiModel.jogPad.jogHint,
-            onJog = { onAction(RemoteAction.Jog(it)) },
-            onNudge = { onAction(RemoteAction.Nudge(it)) },
-            modifier = Modifier
-                .widthIn(max = MAX_JOG_PAD_SIZE)
-                .fillMaxWidth(),
-        )
-        ControlsCard(
-            state = uiModel.controls,
+        RemoteControlPanels(
+            uiModel = uiModel,
+            readout = uiModel.readout,
             onAction = onAction,
-        )
-        PresetsCard(
-            state = uiModel.presets,
-            onRecall = { onAction(RemoteAction.RecallPreset(it)) },
-            onEdit = { onAction(RemoteAction.EditPreset(it)) },
+            jogPadSlot = {
+                JogPad(
+                    enabled = jogPadState.canJog,
+                    disabledHint = jogPadState.jogHint,
+                    onJog = { onAction(RemoteAction.Jog(it)) },
+                    onNudge = { onAction(RemoteAction.Nudge(it)) },
+                    modifier = Modifier
+                        .widthIn(max = MAX_JOG_PAD_SIZE)
+                        .fillMaxWidth(),
+                )
+            },
         )
     }
 }
@@ -311,7 +321,7 @@ private fun CompactRemoteBody(
 private fun WideRemoteBody(
     uiModel: RemoteUiModel,
     showReadoutInLeftPane: Boolean,
-    onAction: (RemoteAction) -> Unit,
+    onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -355,24 +365,39 @@ private fun WideRemoteBody(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (uiModel.showUnauthorizedBanner) {
-                UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
-            }
-            StatusRow(state = uiModel.statusRow)
-            if (!showReadoutInLeftPane) {
-                ReadoutCard(state = uiModel.readout)
-            }
-            ControlsCard(
-                state = uiModel.controls,
+            RemoteControlPanels(
+                uiModel = uiModel,
+                readout = uiModel.readout.takeIf { !showReadoutInLeftPane },
                 onAction = onAction,
-            )
-            PresetsCard(
-                state = uiModel.presets,
-                onRecall = { onAction(RemoteAction.RecallPreset(it)) },
-                onEdit = { onAction(RemoteAction.EditPreset(it)) },
             )
         }
     }
+}
+
+@Composable
+private fun RemoteControlPanels(
+    uiModel: RemoteUiModel,
+    readout: ReadoutState?,
+    onAction: (RemoteContentAction) -> Unit,
+    jogPadSlot: (@Composable () -> Unit)? = null,
+) {
+    if (uiModel.showUnauthorizedBanner) {
+        UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
+    }
+    StatusRow(state = uiModel.statusRow)
+    if (readout != null) {
+        ReadoutCard(state = readout)
+    }
+    jogPadSlot?.invoke()
+    ControlsCard(
+        state = uiModel.controls,
+        onAction = onAction,
+    )
+    PresetsCard(
+        state = uiModel.presets,
+        onRecall = { onAction(RemoteAction.RecallPreset(it)) },
+        onEdit = { onAction(RemoteContentAction.EditPreset(it)) },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -503,7 +528,7 @@ private fun ReadoutCard(
 @Composable
 private fun ControlsCard(
     state: ControlsState,
-    onAction: (RemoteAction) -> Unit,
+    onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val useWrappingRow = LocalDensity.current.fontScale >= LARGE_FONT_SCALE_THRESHOLD
@@ -533,7 +558,7 @@ private fun ControlsCard(
 @Composable
 private fun PrimaryControlButtons(
     state: ControlsState,
-    onAction: (RemoteAction) -> Unit,
+    onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (state.armed) {
@@ -555,7 +580,7 @@ private fun PrimaryControlButtons(
         )
     }
     OutlinedButton(
-        onClick = { onAction(RemoteAction.OpenReference) },
+        onClick = { onAction(RemoteContentAction.OpenReference) },
         enabled = state.canReference,
         contentPadding = TightPadding,
         modifier = modifier.heightIn(min = 52.dp),
@@ -569,79 +594,6 @@ private fun PrimaryControlButtons(
         modifier = modifier.heightIn(min = 52.dp),
     ) {
         Text("Center", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun SpeedSlider(
-    state: SpeedControlState,
-    onSpeedChange: (Double) -> Unit,
-) {
-    val enabled = state.canAdjustSpeed
-    val requestCounter = remember { RequestIdCounter() }
-    // Keying resets any in-flight drag or optimistic target when the link drops or device state updates.
-    var override by remember(enabled, state.speedScale) { mutableStateOf<SpeedOverride>(SpeedOverride.None) }
-
-    val activePending = override as? SpeedOverride.Pending
-    if (activePending != null) {
-        LaunchedEffect(activePending) {
-            delay(REQUEST_TIMEOUT_MS)
-            if (override == activePending) {
-                override = SpeedOverride.None
-            }
-        }
-    }
-
-    val activeScale = resolveDisplayedSpeedScale(state.speedScale, override)
-    val isOverridden = override != SpeedOverride.None
-    val percent = speedScalePercent(activeScale)
-    val percentLabel = if (isOverridden) formatSpeedPercent(activeScale) else state.speedPercentLabel
-    val speedSummary = if (isOverridden) {
-        formatFullPadSpeedSummary(state.panMaxSpeed, state.tiltMaxSpeed, activeScale)
-    } else {
-        state.fullPadSpeedSummary
-    }
-
-    Column {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Speed", style = MaterialTheme.typography.titleSmall)
-            Text(
-                text = percentLabel,
-                style = NumericTitleSmallStyle,
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        if (speedSummary != null) {
-            Text(
-                text = speedSummary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Slider(
-            value = activeScale.toFloat().coerceIn(SPEED_RANGE),
-            onValueChange = { if (enabled) override = SpeedOverride.Dragging(it) },
-            onValueChangeFinished = {
-                val nextOverride = commitSpeedOverride(
-                    current = override,
-                    deviceSpeedScale = state.speedScale,
-                    enabled = enabled,
-                    nextRequestId = requestCounter.next,
-                )
-                override = nextOverride
-                if (nextOverride is SpeedOverride.Pending) {
-                    requestCounter.next = nextOverride.requestId + 1L
-                    onSpeedChange(nextOverride.scale)
-                }
-            },
-            valueRange = SPEED_RANGE,
-            steps = SPEED_SLIDER_STEPS,
-            enabled = enabled,
-            modifier = Modifier.semantics {
-                contentDescription = "Motion speed"
-                stateDescription = "$percent percent"
-            },
-        )
     }
 }
 
@@ -708,38 +660,4 @@ private fun StopButton(
             modifier = Modifier.clearAndSetSemantics {},
         )
     }
-}
-
-internal fun resolveDisplayedSpeedScale(
-    deviceSpeedScale: Double,
-    override: SpeedOverride,
-): Double {
-    val raw = when (override) {
-        SpeedOverride.None -> deviceSpeedScale
-        is SpeedOverride.Dragging -> override.value.toDouble()
-        is SpeedOverride.Pending -> override.scale
-    }
-    return if (raw.isFinite()) raw.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX) else SPEED_SCALE_MAX
-}
-
-internal fun commitSpeedOverride(
-    current: SpeedOverride,
-    deviceSpeedScale: Double,
-    enabled: Boolean,
-    nextRequestId: Long,
-): SpeedOverride {
-    if (!enabled || current !is SpeedOverride.Dragging) return SpeedOverride.None
-    val snapped = snapSpeedScale(current.value)
-    val currentSnapped = snapSpeedScale(deviceSpeedScale.toFloat())
-    return if (snapped != currentSnapped) {
-        SpeedOverride.Pending(scale = snapped, requestId = nextRequestId)
-    } else {
-        SpeedOverride.None
-    }
-}
-
-internal fun snapSpeedScale(raw: Float): Double {
-    if (!raw.isFinite()) return SPEED_SCALE_MAX
-    val quantized = (raw.toDouble() * SPEED_STEPS_PER_UNIT).roundToInt().toDouble() / SPEED_STEPS_PER_UNIT
-    return quantized.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX)
 }

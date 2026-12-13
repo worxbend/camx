@@ -125,11 +125,11 @@ class CamxSession(
         mutationRevision++
         closed = false
         owned = false
-        armUnconfirmed = false
-        stopPending = false
+        // Preserve stopPending and armUnconfirmed (plus lastSentSeq when armUnconfirmed) until
+        // fresh GET /api/state confirms the camera is disarmed, stopped, or on a new epoch.
         lastOfflineMessage = MSG_OFFLINE
         needsRefresh = true
-        lastSentSeq = null
+        if (!armUnconfirmed) lastSentSeq = null
         pendingOp = null
         seqExhaustedEpoch = null
         jogTracker.reset()
@@ -420,7 +420,7 @@ class CamxSession(
             command == null && next.seq != previous?.seq && next.seq != lastSentSeq -> false // foreign controller
             else -> true
         }
-        if (!next.armed || next.stopped) {
+        if (!next.armed || next.stopped || (previous != null && previous.epoch != next.epoch)) {
             stopPending = false
         }
         armUnconfirmed = shouldRetainUnconfirmedArm(previous, next, command)
@@ -440,10 +440,14 @@ class CamxSession(
         next: DeviceState,
         command: Command?,
     ): Boolean {
-        if (!armUnconfirmed || command != null || !next.armed || next.stopped) return false
+        if (!armUnconfirmed || !next.armed || next.stopped) return false
         if (previous == null || previous.epoch != next.epoch) return false
-        val expectedSeq = lastSentSeq ?: previous.seq
-        return next.seq == expectedSeq
+        if (next.resultCode == FirmwareCode.Stale) return false
+        return when (command) {
+            null -> next.seq == (lastSentSeq ?: previous.seq)
+            Command.Arm, Command.Stop -> false
+            else -> next.seq == lastSentSeq || next.seq == previous.seq
+        }
     }
 
     private fun unauthorized() {

@@ -98,12 +98,20 @@ class FormattersTest {
     }
 
     @Test
-    fun parseAngleInRange_acceptsDotAndCommaAndRejectsInvalidOrOutOfRange() {
+    fun parseAngleInRange_acceptsDotCommaAndUnicodeMinusAndRejectsInvalidOrOutOfRange() {
         assertEquals(0.0, parseAngleInRange("0", -170.0, 170.0))
         assertEquals(12.5, parseAngleInRange(" 12,5 ", -30.0, 50.0))
         assertEquals(-30.0, parseAngleInRange("-30.0", -30.0, 50.0))
+        assertEquals(-30.0, parseAngleInRange("${UNICODE_MINUS}30.0", -30.0, 50.0))
+        assertEquals(-12.5, parseAngleInRange("\u221212.5", -170.0, 170.0))
+        assertEquals(-12.5, parseAngleInRange("\u221212,5", -170.0, 170.0))
+        assertEquals(-12.5, parseAngleInRange(" ${UNICODE_MINUS}12,5 ", -30.0, 50.0))
         assertEquals(50.0, parseAngleInRange("50", -30.0, 50.0))
         assertNull(parseAngleInRange("-30.1", -30.0, 50.0))
+        assertNull(parseAngleInRange("${UNICODE_MINUS}30.1", -30.0, 50.0))
+        assertNull(parseAngleInRange("\u2212200", -170.0, 170.0))
+        assertNull(parseAngleInRange("${UNICODE_MINUS}${UNICODE_MINUS}10", -30.0, 50.0))
+        assertNull(parseAngleInRange("${UNICODE_MINUS}Infinity", -170.0, 170.0))
         assertNull(parseAngleInRange("50.1", -30.0, 50.0))
         assertNull(parseAngleInRange("NaN", -170.0, 170.0))
         assertNull(parseAngleInRange("Infinity", -170.0, 170.0))

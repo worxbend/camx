@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,6 +70,7 @@ private val CardinalDirections = listOf(
     Offset(1f, 0f),
 )
 
+@Stable
 private class JogKnobState(private val animationScope: CoroutineScope) {
     private val _offset = mutableStateOf(Offset.Zero)
     private var springJob: Job? = null
@@ -145,13 +147,26 @@ fun JogPad(
     Box(
         modifier
             .aspectRatio(1f)
-            .jogPadSemantics(enabled = enabled, disabledHint = disabledHint, onNudge = onNudge)
-            .jogPadDrag(
-                enabled = enabled,
-                knobState = knobState,
-                haptics = haptics,
-                onJogState = onJogState,
-            ),
+            .semantics(mergeDescendants = true) {
+                contentDescription = "Jog pad"
+                stateDescription = if (enabled) "Drag to move pan and tilt. Release to brake." else disabledHint
+                if (enabled) {
+                    customActions = listOf(
+                        CustomAccessibilityAction("Nudge left") { onNudge(JogVector(-NUDGE, 0.0)); true },
+                        CustomAccessibilityAction("Nudge right") { onNudge(JogVector(NUDGE, 0.0)); true },
+                        CustomAccessibilityAction("Nudge up") { onNudge(JogVector(0.0, NUDGE)); true },
+                        CustomAccessibilityAction("Nudge down") { onNudge(JogVector(0.0, -NUDGE)); true },
+                    )
+                } else {
+                    disabled()
+                }
+            }
+            .pointerInput(enabled, knobState, haptics) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    trackJogGesture(knobState = knobState, haptics = haptics, onJogState = onJogState)
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         JogPadCanvas(
@@ -165,37 +180,6 @@ fun JogPad(
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
-    }
-}
-
-private fun Modifier.jogPadSemantics(
-    enabled: Boolean,
-    disabledHint: String,
-    onNudge: (JogVector) -> Unit,
-): Modifier = semantics(mergeDescendants = true) {
-    contentDescription = "Jog pad"
-    stateDescription = if (enabled) "Drag to move pan and tilt. Release to brake." else disabledHint
-    if (enabled) {
-        customActions = listOf(
-            CustomAccessibilityAction("Nudge left") { onNudge(JogVector(-NUDGE, 0.0)); true },
-            CustomAccessibilityAction("Nudge right") { onNudge(JogVector(NUDGE, 0.0)); true },
-            CustomAccessibilityAction("Nudge up") { onNudge(JogVector(0.0, NUDGE)); true },
-            CustomAccessibilityAction("Nudge down") { onNudge(JogVector(0.0, -NUDGE)); true },
-        )
-    } else {
-        disabled()
-    }
-}
-
-private fun Modifier.jogPadDrag(
-    enabled: Boolean,
-    knobState: JogKnobState,
-    haptics: HapticFeedback,
-    onJogState: State<(JogVector) -> Unit>,
-): Modifier = pointerInput(enabled) {
-    if (!enabled) return@pointerInput
-    awaitEachGesture {
-        trackJogGesture(knobState = knobState, haptics = haptics, onJogState = onJogState)
     }
 }
 

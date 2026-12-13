@@ -112,13 +112,17 @@ android {
     lint {
         checkDependencies = true
         abortOnError = true
+        warningsAsErrors = true
         checkReleaseBuilds = true
+        // Keep pinned dependency/AGP upgrade advisories non-blocking while failing on code/Compose/a11y warnings.
+        informational += setOf("AndroidGradlePluginVersion", "GradleDependency")
     }
 }
 
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
+        allWarningsAsErrors.set(true)
     }
 }
 

@@ -2,6 +2,8 @@ package dev.camx.remote.app.ui
 
 import androidx.compose.runtime.saveable.SaverScope
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import dev.camx.remote.protocol.JOG_DEFAULT_DEAD_ZONE
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.PRESET_SLOTS
@@ -257,5 +259,158 @@ class RemoteUiHelpersTest {
         assertEquals(JogVector.Zero, padOffsetToJogVector(Offset.Infinite))
         assertEquals(JogVector.Zero, padOffsetToJogVector(Offset(Float.NaN, 0f)))
         assertEquals(JogVector.Zero, padOffsetToJogVector(Offset(0f, Float.NEGATIVE_INFINITY)))
+    }
+
+    @Test
+    fun resolveRemoteLayoutProtectsJogPadOnMediumWidthShortAndLargeFontWindows() {
+        // Compact phone windows stay single-column.
+        assertEquals(
+            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 599.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+
+        // Medium-wide windows (600..719 dp) use two panes but keep readout in the scrollable right pane.
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 600.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 719.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+
+        // Wide landscape windows shorter than 680 dp keep readout in the right pane so JogPad is never crushed.
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 420.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 720.dp, heightDp = 679.dp, fontScale = 1.0f),
+        )
+
+        // Tall-wide tablet windows at normal font scale place readout above JogPad in the left pane.
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = true),
+            resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = true),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = 1.29f),
+        )
+
+        // Large font scales push readout to the scrollable right pane even on tall-wide windows.
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = 1.3f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = 1.5f),
+        )
+
+        // Unspecified or non-finite inputs fail conservatively.
+        assertEquals(
+            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = Dp.Unspecified, heightDp = 760.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = Dp.Infinity, heightDp = 760.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = Dp.Unspecified, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = Dp.Infinity, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = Float.NaN),
+        )
+        assertEquals(
+            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = Float.POSITIVE_INFINITY),
+        )
+    }
+
+    @Test
+    fun resolvePresetTapModeCoversAllAvailabilityCombinations() {
+        assertEquals(PresetTapMode.Recall, resolvePresetTapMode(presetValid = true, canRecall = true, canEdit = true))
+        assertEquals(PresetTapMode.Recall, resolvePresetTapMode(presetValid = true, canRecall = true, canEdit = false))
+        assertEquals(
+            PresetTapMode.EditWhenRecallUnavailable,
+            resolvePresetTapMode(presetValid = true, canRecall = false, canEdit = true),
+        )
+        assertEquals(PresetTapMode.Disabled, resolvePresetTapMode(presetValid = true, canRecall = false, canEdit = false))
+        assertEquals(PresetTapMode.SaveEmpty, resolvePresetTapMode(presetValid = false, canRecall = true, canEdit = true))
+        assertEquals(PresetTapMode.Disabled, resolvePresetTapMode(presetValid = false, canRecall = true, canEdit = false))
+        assertEquals(PresetTapMode.SaveEmpty, resolvePresetTapMode(presetValid = false, canRecall = false, canEdit = true))
+        assertEquals(PresetTapMode.Disabled, resolvePresetTapMode(presetValid = false, canRecall = false, canEdit = false))
+    }
+
+    @Test
+    fun resolvePresetColumnsSwitchesToTwoColumnsOnNarrowOrLargeFontWindows() {
+        assertEquals(4, resolvePresetColumns(windowWidthDp = 340.dp, fontScale = 1.0f))
+        assertEquals(4, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = 1.29f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 339.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 840.dp, fontScale = 2.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = Dp.Unspecified, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = Dp.Infinity, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = Float.NaN))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = Float.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun presetEditAvailabilityToDialogPolicyMapsAllStates() {
+        assertEquals(5, PresetEditAvailability.entries.size)
+        assertEquals(
+            PresetDialogPolicy(
+                guidance = "Connecting to the camera…",
+                textFieldEnabled = false,
+                canSave = false,
+                canClear = false,
+            ),
+            PresetEditAvailability.Connecting.toDialogPolicy(),
+        )
+        assertEquals(
+            PresetDialogPolicy(
+                guidance = "Firmware 1.1.0 or newer is required to save or clear presets.",
+                textFieldEnabled = false,
+                canSave = false,
+                canClear = false,
+            ),
+            PresetEditAvailability.UnsupportedFirmware.toDialogPolicy(),
+        )
+        assertEquals(
+            PresetDialogPolicy(
+                guidance = "Camera offline. Reconnect to save or clear presets.",
+                textFieldEnabled = false,
+                canSave = false,
+                canClear = false,
+            ),
+            PresetEditAvailability.Offline.toDialogPolicy(),
+        )
+        assertEquals(
+            PresetDialogPolicy(
+                guidance = "To save, the head must be referenced and at rest.",
+                textFieldEnabled = true,
+                canSave = false,
+                canClear = true,
+            ),
+            PresetEditAvailability.NeedsReferenceOrRest.toDialogPolicy(),
+        )
+        assertEquals(
+            PresetDialogPolicy(
+                guidance = "Save where the head points now.",
+                textFieldEnabled = true,
+                canSave = true,
+                canClear = true,
+            ),
+            PresetEditAvailability.Ready.toDialogPolicy(),
+        )
     }
 }

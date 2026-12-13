@@ -69,7 +69,7 @@ fun AngleDial(
     val zero = fractions.zero
     val finiteDegrees = degrees?.takeIf(Double::isFinite)
     val displayReadout = readout ?: finiteDegrees?.let { formatDegrees(it) } ?: UNKNOWN_READOUT
-    val spokenReadout = if (finiteDegrees == null) "unknown" else displayReadout
+    val spokenReadout = if (displayReadout == UNKNOWN_READOUT) "unknown" else displayReadout
     val (limitsText, spokenLimits) = remember(min, max) {
         val minText = formatDegrees(min, 0)
         val maxText = formatDegrees(max, 0)

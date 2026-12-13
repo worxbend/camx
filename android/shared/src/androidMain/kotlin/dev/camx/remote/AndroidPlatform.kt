@@ -8,6 +8,7 @@ import dev.camx.remote.protocol.BEACON_MAX_BYTES
 import dev.camx.remote.protocol.BEACON_PORT
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -116,9 +117,11 @@ private suspend fun FlowCollector<Datagram>.receiveBeaconLoop(socket: DatagramSo
     }
 }
 
-private inline fun closeQuietly(action: () -> Unit) {
+private fun closeQuietly(action: () -> Unit) {
     try {
         action()
+    } catch (e: CancellationException) {
+        throw e
     } catch (_: Exception) {
         // Cleanup must not mask the primary failure or skip releasing sibling resources.
     }

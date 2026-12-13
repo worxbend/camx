@@ -92,6 +92,10 @@ internal class CameraSessionController(
     }
 
     fun send(command: Command) {
+        if (command is Command.Stop) {
+            stop()
+            return
+        }
         if (cleared) return
         val session = currentSession ?: return
         val scope = activeCommandScope() ?: return

@@ -17,21 +17,53 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.Preset
 
-private const val PRESET_COLUMNS = 4
-private val PRESET_ROWS: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS)
+private const val PRESET_COLUMNS_WIDE = 4
+private const val PRESET_COLUMNS_COMPACT = 2
+private val COMPACT_PRESET_GRID_WIDTH = 340.dp
+private val PRESET_ROWS_4_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_WIDE)
+private val PRESET_ROWS_2_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_COMPACT)
 private val EMPTY_PRESET = Preset()
 
-/** 4 × 2 grid. Tap recalls a saved preset (or opens save on v1.1+); long-press edits on v1.1+. */
+internal enum class PresetTapMode {
+    Recall,
+    EditWhenRecallUnavailable,
+    SaveEmpty,
+    Disabled,
+}
+
+internal fun resolvePresetTapMode(
+    presetValid: Boolean,
+    canRecall: Boolean,
+    canEdit: Boolean,
+): PresetTapMode = when {
+    presetValid && canRecall -> PresetTapMode.Recall
+    presetValid && canEdit -> PresetTapMode.EditWhenRecallUnavailable
+    !presetValid && canEdit -> PresetTapMode.SaveEmpty
+    else -> PresetTapMode.Disabled
+}
+
+internal fun resolvePresetColumns(windowWidthDp: Dp, fontScale: Float): Int {
+    val useTwoColumns = !windowWidthDp.value.isFinite() ||
+        windowWidthDp < COMPACT_PRESET_GRID_WIDTH ||
+        !fontScale.isFinite() ||
+        fontScale >= LARGE_FONT_SCALE_THRESHOLD
+    return if (useTwoColumns) PRESET_COLUMNS_COMPACT else PRESET_COLUMNS_WIDE
+}
+
+/** Adaptive 4 × 2 (or 2 × 4 on narrow/large-font displays) preset grid. */
 @Composable
 fun PresetGrid(
     state: PresetsUiState,
@@ -39,8 +71,19 @@ fun PresetGrid(
     onEdit: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Read container width directly instead of BoxWithConstraints to avoid subcomposition overhead.
+    val containerWidthPx = LocalWindowInfo.current.containerSize.width
+    val density = LocalDensity.current
+    val columns = with(density) {
+        resolvePresetColumns(
+            windowWidthDp = containerWidthPx.toDp(),
+            fontScale = fontScale,
+        )
+    }
+    val rows = if (columns == PRESET_COLUMNS_COMPACT) PRESET_ROWS_2_COL else PRESET_ROWS_4_COL
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (rowSlots in PRESET_ROWS) {
+        for (rowSlots in rows) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (slot in rowSlots) {
                     PresetTile(
@@ -94,10 +137,12 @@ private fun PresetTile(
     val containerColor = if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh
     val titleColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurface
     val metaColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurfaceVariant
-    val canTapRecall = preset.valid && canRecall
-    val canTapEditValid = preset.valid && !canRecall && canEdit
-    val canTapSave = !preset.valid && canEdit
-    val interactive = canTapRecall || canEdit
+    val tapMode = resolvePresetTapMode(
+        presetValid = preset.valid,
+        canRecall = canRecall,
+        canEdit = canEdit,
+    )
+    val interactive = tapMode != PresetTapMode.Disabled
 
     Column(
         modifier
@@ -108,17 +153,20 @@ private fun PresetTile(
             .combinedClickable(
                 enabled = interactive,
                 role = Role.Button,
-                onClickLabel = when {
-                    canTapRecall -> "Move to preset"
-                    canTapEditValid -> "Save or clear preset"
-                    canTapSave -> "Save preset"
-                    else -> null
+                onClickLabel = when (tapMode) {
+                    PresetTapMode.Recall -> "Move to preset"
+                    PresetTapMode.EditWhenRecallUnavailable -> "Save or clear preset"
+                    PresetTapMode.SaveEmpty -> "Save preset"
+                    PresetTapMode.Disabled -> null
                 },
                 onLongClickLabel = if (canEdit) "Save or clear preset" else null,
                 onClick = {
-                    when {
-                        canTapRecall -> onRecall(slot)
-                        canTapEditValid || canTapSave -> onEdit(slot)
+                    when (tapMode) {
+                        PresetTapMode.Recall -> onRecall(slot)
+                        PresetTapMode.EditWhenRecallUnavailable,
+                        PresetTapMode.SaveEmpty,
+                        -> onEdit(slot)
+                        PresetTapMode.Disabled -> Unit
                     }
                 },
                 onLongClick = if (canEdit) {
@@ -129,7 +177,7 @@ private fun PresetTile(
             )
             .clearAndSetSemantics {
                 contentDescription = copy.spokenDescription
-                if (canTapEditValid) {
+                if (tapMode == PresetTapMode.EditWhenRecallUnavailable) {
                     stateDescription = "Recall unavailable; tap or hold to save or clear"
                 }
             }
@@ -158,6 +206,7 @@ private fun PresetTile(
 
 @Preview(name = "PresetGrid Light", showBackground = true)
 @Preview(name = "PresetGrid Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Preview(name = "PresetGrid Large Font", showBackground = true, fontScale = 1.5f)
 @Composable
 private fun PresetGridPreview() {
     val state = remember {

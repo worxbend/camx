@@ -83,12 +83,12 @@ internal fun formatFullPadSpeedSummary(
 }
 
 /**
- * Parses a user-entered decimal angle accepting '.' or ',' as decimal separator,
- * returning null if malformed, non-finite, or outside [min]..[max].
+ * Parses a user-entered decimal angle accepting '.' or ',' as decimal separator
+ * and ASCII or Unicode minus, returning null if malformed, non-finite, or outside [min]..[max].
  */
 fun parseAngleInRange(input: String, min: Double, max: Double): Double? {
     if (!min.isFinite() || !max.isFinite() || min > max) return null
-    val parsed = input.trim().replace(',', '.').toDoubleOrNull() ?: return null
+    val parsed = input.trim().replace(UNICODE_MINUS, '-').replace(',', '.').toDoubleOrNull() ?: return null
     return parsed.takeIf { it.isFinite() && it in min..max }
 }
 

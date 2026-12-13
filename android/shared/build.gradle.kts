@@ -1,3 +1,4 @@
+import com.android.build.api.dsl.Lint
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,16 +8,28 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-lint {
+private fun Lint.configureSharedLint() {
     abortOnError = true
+    warningsAsErrors = true
+    // Keep pinned dependency/AGP upgrade advisories non-blocking while failing on code warnings.
+    informational += setOf("AndroidGradlePluginVersion", "GradleDependency")
+}
+
+lint {
+    configureSharedLint()
 }
 
 kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+
     android {
         namespace = "dev.camx.remote.shared"
         compileSdk = libs.versions.compileSdk.get().toInt()
         minSdk = libs.versions.minSdk.get().toInt()
         compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
+        lint { configureSharedLint() }
         withHostTest {} // run commonTest on the Android classpath too
     }
     // Plain JVM target so the protocol tests run fast without Android.
