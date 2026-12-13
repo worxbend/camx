@@ -5,6 +5,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 
+internal const val MAX_WIRE_TEXT_LENGTH = 64
+
+internal fun String.isBoundedPrintableAscii(maxLength: Int = MAX_WIRE_TEXT_LENGTH): Boolean =
+    length <= maxLength && all { it in ' '..'~' }
+
 /** Body of GET /api/state and of every command response (firmware status.hpp). */
 @Serializable
 data class DeviceState(
@@ -31,6 +36,15 @@ data class DeviceState(
     val presets: List<Preset> = emptyList(),
 ) {
     init {
+        require(firmware.isBoundedPrintableAscii()) {
+            "firmware must be printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
+        require(result.isNotEmpty() && result.isBoundedPrintableAscii()) {
+            "result must be non-empty printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
+        require(fault.isNotEmpty() && fault.isBoundedPrintableAscii()) {
+            "fault must be non-empty printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
         require(axes.size == 2) { "device state must contain 2 axes" }
         require(epoch in 0L..MAX_SEQ) { "epoch out of range" }
         require(seq in 0L..MAX_SEQ) { "seq out of range" }
@@ -86,6 +100,9 @@ data class Pose(val valid: Boolean = false, val pan: Double = 0.0, val tilt: Dou
 data class Preset(val valid: Boolean = false, val pan: Double = 0.0, val tilt: Double = 0.0, val name: String = "") {
     init {
         require(pan.isFinite() && tilt.isFinite()) { "preset angles must be finite" }
+        require(name.isBoundedPrintableAscii()) {
+            "preset name must be printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
     }
 }
 

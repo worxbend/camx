@@ -2,24 +2,30 @@ package dev.camx.remote
 
 import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.FailureKind
+import dev.camx.remote.client.MAX_COMMAND_BYTES
 import dev.camx.remote.client.MAX_RESPONSE_BYTES
 import dev.camx.remote.client.Reply
+import dev.camx.remote.protocol.BEACON_MAX_BYTES
+import dev.camx.remote.protocol.parseBeacon
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -28,6 +34,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
 
@@ -45,7 +52,9 @@ class CamxClientHostTest {
     }
 
     private fun serveOnce(rawResponse: String, requestLineOut: AtomicReference<String>? = null): Pair<ServerSocket, Thread> {
-        val server = ServerSocket(0)
+        val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress()).apply {
+            soTimeout = 5_000
+        }
         val worker = thread(isDaemon = true) {
             try {
                 server.accept().use { socket ->
@@ -68,7 +77,7 @@ class CamxClientHostTest {
 
     @Test
     fun rejectsInvalidTokensWithoutOpeningNetworkConnection() = withHttpClient { http ->
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
             val connected = AtomicBoolean(false)
             val acceptor = thread(isDaemon = true) {
                 try {
@@ -84,8 +93,38 @@ class CamxClientHostTest {
                 assertEquals(Reply.Unauthorized, client.readState())
                 assertEquals(Reply.Unauthorized, client.command("""{"op":"stop"}"""))
             }
-            acceptor.join(1_000)
+            acceptor.join(2_000)
             assertFalse(connected.get(), "invalid tokens must not touch the network")
+        }
+    }
+
+    @Test
+    fun rejectsInvalidCommandBodiesWithoutOpeningNetworkConnection() = withHttpClient { http ->
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
+            val connected = AtomicBoolean(false)
+            val acceptor = thread(isDaemon = true) {
+                try {
+                    server.soTimeout = 300
+                    server.accept().use { connected.set(true) }
+                } catch (_: Exception) {
+                    // Expected timeout when no client connects.
+                }
+            }
+            val client = CamxClient(http, "http://127.0.0.1:${server.localPort}", "valid-token")
+            val invalidBodies = listOf(
+                "",
+                "a".repeat(MAX_COMMAND_BYTES + 1),
+                // Fewer than 768 UTF-16 code units, but > 768 UTF-8 bytes.
+                "é".repeat(MAX_COMMAND_BYTES / 2 + 1),
+                "{\"op\":\"stop\u0000\"}",
+            )
+            for (body in invalidBodies) {
+                val reply = assertIs<Reply.Failed>(client.command(body))
+                assertEquals(FailureKind.InvalidRequest, reply.kind)
+                assertEquals("Invalid command payload", reply.reason)
+            }
+            acceptor.join(2_000)
+            assertFalse(connected.get(), "invalid command payloads must not touch the network")
         }
     }
 
@@ -187,12 +226,14 @@ class CamxClientHostTest {
 
     @Test
     fun mapsTimeoutsAndPropagatesCancellation(): Unit = runBlocking {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 5_000
+            val release = CountDownLatch(1)
             val hold = thread(isDaemon = true) {
                 try {
-                    server.accept().use { Thread.sleep(2_000) }
+                    server.accept().use { release.await(5, TimeUnit.SECONDS) }
                 } catch (_: Exception) {
-                    // Interrupted once the timeout test completes.
+                    // Unblocked once the timeout test finishes.
                 }
             }
             val fastTimeoutHttp = HttpClient(OkHttp) {
@@ -206,60 +247,109 @@ class CamxClientHostTest {
             }
             try {
                 val client = CamxClient(fastTimeoutHttp, "http://127.0.0.1:${server.localPort}", "valid-token")
-                assertEquals(Reply.Timeout, client.readState())
+                assertEquals(Reply.Timeout, withTimeout(5_000) { client.readState() })
             } finally {
+                release.countDown()
                 fastTimeoutHttp.close()
                 hold.interrupt()
+                hold.join(2_000)
             }
         }
 
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 5_000
+            val accepted = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
             val hold = thread(isDaemon = true) {
                 try {
-                    server.accept().use { Thread.sleep(2_000) }
+                    server.accept().use {
+                        accepted.complete(Unit)
+                        release.await(5, TimeUnit.SECONDS)
+                    }
                 } catch (_: Exception) {
-                    // Interrupted once the cancellation test completes.
+                    // Unblocked once the cancellation test finishes.
                 }
             }
             val http = camxHttpClient()
             try {
                 val client = CamxClient(http, "http://127.0.0.1:${server.localPort}", "valid-token")
                 val job = async(Dispatchers.IO) { client.readState() }
-                delay(50)
+                withTimeout(5_000) { accepted.await() }
                 job.cancel()
-                assertFailsWith<CancellationException> { job.await() }
+                withTimeout(5_000) {
+                    assertFailsWith<CancellationException> { job.await() }
+                }
             } finally {
+                release.countDown()
                 http.close()
                 hold.interrupt()
+                hold.join(2_000)
             }
         }
     }
 
     @Test
     fun udpBeaconDatagramsReceivesIpv4AndCancelsImmediately(): Unit = runBlocking {
-        val port = DatagramSocket(0).use { it.localPort }
+        val boundPort = CompletableDeferred<Int>()
         val received = async(Dispatchers.IO) {
-            udpBeaconDatagrams(port = port, ioDispatcher = Dispatchers.IO).first()
+            udpBeaconDatagrams(
+                port = 0,
+                ioDispatcher = Dispatchers.IO,
+                onBound = { boundPort.complete(it) },
+            ).first()
         }
-        delay(50)
+        val port = withTimeout(5_000) { boundPort.await() }
         val payload = """{"camx":1}""".toByteArray()
         DatagramSocket().use { sender ->
-            sender.send(DatagramPacket(payload, payload.size, InetAddress.getByName("127.0.0.1"), port))
+            sender.send(DatagramPacket(payload, payload.size, InetAddress.getLoopbackAddress(), port))
         }
-        val datagram = received.await()
+        val datagram = withTimeout(5_000) { received.await() }
         assertEquals("127.0.0.1", datagram.sourceHost)
         assertEquals("""{"camx":1}""", datagram.payload.decodeToString())
 
         // Cancellation must wake socket.receive() promptly rather than waiting for the 1 s soTimeout.
-        val cancelPort = DatagramSocket(0).use { it.localPort }
+        val cancelBound = CompletableDeferred<Int>()
         val collector = launch(Dispatchers.IO) {
-            udpBeaconDatagrams(port = cancelPort, ioDispatcher = Dispatchers.IO).collect { }
+            udpBeaconDatagrams(
+                port = 0,
+                ioDispatcher = Dispatchers.IO,
+                onBound = { cancelBound.complete(it) },
+            ).collect { }
         }
-        delay(80)
+        withTimeout(5_000) { cancelBound.await() }
         val start = TimeSource.Monotonic.markNow()
-        collector.cancelAndJoin()
+        withTimeout(5_000) { collector.cancelAndJoin() }
         val elapsedMs = start.elapsedNow().inWholeMilliseconds
         assertTrue(elapsedMs < 500, "cancellation took ${elapsedMs}ms (expected immediate wakeup)")
+    }
+
+    @Test
+    fun udpBeaconDatagramsEmitsOversizePayloadWithoutTruncation(): Unit = runBlocking {
+        val boundPort = CompletableDeferred<Int>()
+        val received = async(Dispatchers.IO) {
+            udpBeaconDatagrams(
+                port = 0,
+                ioDispatcher = Dispatchers.IO,
+                onBound = { boundPort.complete(it) },
+            ).first()
+        }
+        val port = withTimeout(5_000) { boundPort.await() }
+        val oversizePayload = ByteArray(BEACON_MAX_BYTES + 32) { 'x'.code.toByte() }
+        DatagramSocket().use { sender ->
+            sender.send(
+                DatagramPacket(
+                    oversizePayload,
+                    oversizePayload.size,
+                    InetAddress.getLoopbackAddress(),
+                    port,
+                ),
+            )
+        }
+        val datagram = withTimeout(5_000) { received.await() }
+        assertEquals("127.0.0.1", datagram.sourceHost)
+        assertEquals(oversizePayload.size, datagram.payload.size)
+        assertTrue(oversizePayload.contentEquals(datagram.payload))
+        assertNull(parseBeacon(datagram.payload, datagram.sourceHost))
     }
 
     @Test

@@ -3,6 +3,7 @@ package dev.camx.remote
 import dev.camx.remote.client.API_TOKEN_MAX_BYTES
 import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.FailureKind
+import dev.camx.remote.client.MAX_COMMAND_BYTES
 import dev.camx.remote.client.MAX_RESPONSE_BYTES
 import dev.camx.remote.client.Reply
 import dev.camx.remote.client.camxDefaults
@@ -253,6 +254,116 @@ class CamxClientTest {
         val content = assertIs<TextContent>(postReq.body)
         assertEquals(ContentType.Application.Json, content.contentType)
         assertEquals(body, content.text)
+    }
+
+    @Test
+    fun rejectsInvalidBaseUrlsWithoutCallingEngineOrSendingToken() = runTest {
+        val badUrls = listOf(
+            "",
+            "   ",
+            "192.168.1.40",
+            "ftp://192.168.1.40",
+            "javascript:alert(1)",
+            "http://",
+            "https://///",
+            "http://:80",
+            "http://user@192.168.1.40",
+            "http://user:pass@192.168.1.40",
+            "http://192.168.1.40?foo=bar",
+            "http://192.168.1.40/?token=leak",
+            "http://192.168.1.40#frag",
+            "http://192.168.1.40/api",
+            "http://192.168.1.40/sub/",
+            "http://192.168.1.40\\evil",
+            "http://192.168.1.40 ",
+            " http://192.168.1.40",
+            "http://192.168.1.40\r\nX-Injected: 1",
+            "http://192.168.1.40:0",
+            "http://192.168.1.40:65536",
+            "http://999.999.999.999",
+            "http://fe80::1",
+            "http://[bad-ipv6]",
+        )
+        for (badUrl in badUrls) {
+            var engineCalls = 0
+            val engine = FakeHttpEngine { request ->
+                engineCalls++
+                responseOf(HttpStatusCode.OK, validStateJson())(request)
+            }
+            HttpClient(engine) { camxDefaults() }.use { http ->
+                val client = CamxClient(http, badUrl, validToken)
+                val readReply = assertIs<Reply.Failed>(client.readState(), "expected failure for $badUrl")
+                assertEquals(FailureKind.InvalidRequest, readReply.kind, "url=$badUrl")
+                assertEquals("Invalid camera address", readReply.reason)
+
+                val cmdReply = assertIs<Reply.Failed>(client.command("""{"op":"stop"}"""), "expected failure for $badUrl")
+                assertEquals(FailureKind.InvalidRequest, cmdReply.kind, "url=$badUrl")
+                assertEquals("Invalid camera address", cmdReply.reason)
+                assertEquals(0, engineCalls, "invalid baseUrl must never hit engine: $badUrl")
+            }
+        }
+
+        val validUrls = listOf(
+            "https://192.168.1.40:8443/",
+            "http://[fe80::1]:8080",
+            "http://[::1]",
+            "http://camx-mini.local:8080",
+        )
+        for (goodUrl in validUrls) {
+            var engineCalls = 0
+            val engine = FakeHttpEngine { request ->
+                engineCalls++
+                responseOf(HttpStatusCode.OK, validStateJson())(request)
+            }
+            HttpClient(engine) { camxDefaults() }.use { http ->
+                val reply = assertIs<Reply.State>(CamxClient(http, goodUrl, validToken).readState(), "url=$goodUrl")
+                assertTrue(reply.accepted)
+                assertEquals(1, engineCalls)
+            }
+        }
+    }
+
+    @Test
+    fun validatesCommandPayloadBoundsBeforeCallingEngine() = runTest {
+        assertEquals(768, MAX_COMMAND_BYTES)
+
+        val exactBody = """{"op":"stop","pad":"""" + "x".repeat(MAX_COMMAND_BYTES - 22) + """"}"""
+        assertEquals(MAX_COMMAND_BYTES, exactBody.encodeToByteArray().size)
+
+        val overAsciiBody = exactBody + " "
+        assertEquals(MAX_COMMAND_BYTES + 1, overAsciiBody.encodeToByteArray().size)
+
+        // 385 two-byte UTF-8 chars = 770 UTF-8 bytes even though length is 385 <= 768.
+        val overUtf8Body = "\u00e9".repeat(385)
+        assertTrue(overUtf8Body.length < MAX_COMMAND_BYTES)
+        assertTrue(overUtf8Body.encodeToByteArray().size > MAX_COMMAND_BYTES)
+
+        var engineCalls = 0
+        val engine = FakeHttpEngine { request ->
+            engineCalls++
+            responseOf(HttpStatusCode.OK, validStateJson())(request)
+        }
+        HttpClient(engine) { camxDefaults() }.use { http ->
+            val client = CamxClient(http, "http://10.0.0.5", validToken)
+
+            val okReply = assertIs<Reply.State>(client.command(exactBody))
+            assertTrue(okReply.accepted)
+            assertEquals(1, engineCalls)
+
+            val invalidBodies = listOf(
+                "",
+                "\u0000",
+                """{"op":"stop"}""" + "\u0000",
+                overAsciiBody,
+                overUtf8Body,
+            )
+            for (badBody in invalidBodies) {
+                val failed = assertIs<Reply.Failed>(client.command(badBody))
+                assertEquals(FailureKind.InvalidRequest, failed.kind)
+                assertEquals("Invalid command payload", failed.reason)
+            }
+            assertEquals(1, engineCalls, "invalid command payloads must never hit engine")
+        }
     }
 }
 

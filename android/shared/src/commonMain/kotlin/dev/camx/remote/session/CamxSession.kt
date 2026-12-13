@@ -105,6 +105,9 @@ class CamxSession(
     private var lastReadAttemptAt = NEVER
     private var lastMutationAt = NEVER
     private var stopGeneration = 0
+    private var mutationRevision = 0
+    private var armUnconfirmed = false
+    private var stopPending = false
     private var pendingOp: String? = null
     private var notice: Notice? = null
     private var noticeCount = 0L
@@ -112,8 +115,12 @@ class CamxSession(
     /** Starts (or restarts) the session. Ownership always starts false: no auto-arm. */
     fun start() {
         if (loop?.isActive == true) return
+        stopGeneration++
+        mutationRevision++
         closed = false
         owned = false
+        armUnconfirmed = false
+        stopPending = false
         needsRefresh = true
         lastSentSeq = null
         pendingOp = null
@@ -131,11 +138,13 @@ class CamxSession(
         loop = null
     }
 
-    /** True when this session owns an armed camera, has a jog active/desired, or has an arm request in flight. */
+    /** True when this session owns an armed camera, has a jog active/desired, or has an unconfirmed arm or STOP. */
     fun needsEmergencyStop(): Boolean =
         (owned && known?.armed == true) ||
             jogTracker.isActiveOrDesired ||
-            pendingOp == Command.Arm.op
+            pendingOp == Command.Arm.op ||
+            armUnconfirmed ||
+            stopPending
 
     /** App left the foreground: STOP if anything could move, then go quiet. */
     fun onBackground() {
@@ -150,14 +159,14 @@ class CamxSession(
 
     /** Latched STOP, sent immediately on its own request. Never retried automatically. */
     fun stop() {
-        val generation = beginStop()
-        scope.launch { dispatchStop(generation) }
+        val token = beginStop()
+        scope.launch { dispatchStop(token) }
     }
 
     /** Sends latched STOP immediately and suspends until the camera replies or fails. */
     suspend fun stopAndAwait() {
-        val generation = beginStop()
-        dispatchStop(generation)
+        val token = beginStop()
+        dispatchStop(token)
     }
 
     /** A user command. Reads state first if needed; returns true when the camera accepted it. */
@@ -165,7 +174,7 @@ class CamxSession(
         require(command !is Command.Stop) { "use stop()" }
         val genAtCall = stopGeneration
         return mutex.withLock {
-            if (closed || genAtCall != stopGeneration) return@withLock false
+            if (closed || genAtCall != stopGeneration || link == Link.Unauthorized) return@withLock false
             val wasOffline = link == Link.Offline
             if (known == null || needsRefresh) refresh()
             if (closed || genAtCall != stopGeneration || link == Link.Unauthorized) return@withLock false
@@ -187,32 +196,37 @@ class CamxSession(
         }
     }
 
-    private fun beginStop(): Int {
+    private fun beginStop(): StopToken {
         stopGeneration++
+        armUnconfirmed = false
+        stopPending = true
         lastSentSeq = null
         jogTracker.clearOnStop()
         owned = false
         publish()
-        return stopGeneration
+        return StopToken(stopGeneration, mutationRevision)
     }
 
-    private suspend fun dispatchStop(generation: Int) {
+    private suspend fun dispatchStop(token: StopToken) {
         val reply = try {
             transport.command(Command.Stop.encode(null, null))
         } catch (e: CancellationException) {
-            if (generation == stopGeneration) {
+            if (token.generation == stopGeneration) {
                 needsRefresh = true
                 publish()
             }
             throw e
         }
-        if (generation != stopGeneration) {
+        if (token.generation == stopGeneration) {
+            stopPending = false
+        }
+        if (token.generation != stopGeneration || token.revision != mutationRevision) {
             needsRefresh = true
             publish()
             return
         }
         when (reply) {
-            is Reply.State -> adopt(reply.state, Command.Stop, generation, reply.accepted)
+            is Reply.State -> adopt(reply.state, Command.Stop, token.generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
             Reply.Timeout, is Reply.Failed -> {
                 needsRefresh = true
@@ -267,6 +281,7 @@ class CamxSession(
             Reply.Timeout, is Reply.Failed -> {
                 if (link != Link.Offline) notify(MSG_OFFLINE)
                 link = Link.Offline
+                needsRefresh = true
                 jogTracker.dropJog()
             }
         }
@@ -283,6 +298,7 @@ class CamxSession(
         val seq = nextSequence(base) ?: return false
         val generation = stopGeneration
         lastSentSeq = seq
+        if (command == Command.Arm) armUnconfirmed = true
         val sentAt = now()
         val reply = sendCommandOrAbort(command.encode(base.epoch, seq))
         if (generation != stopGeneration) {
@@ -323,49 +339,55 @@ class CamxSession(
         reply: Reply,
         generation: Int,
         sentAt: Long,
-    ): Boolean {
-        var outcome: JogOutcome = JogOutcome.Rejected
-        val accepted = when (reply) {
-            is Reply.State -> {
-                val code = reply.state.resultCode
-                if (code != FirmwareCode.Invalid && code != FirmwareCode.Stale) {
-                    lastMutationAt = sentAt
-                }
-                val lapsed = command is Command.Jog && jogTracker.isLapsedRenewal(command.vector, reply)
-                adopt(reply.state, command, generation, reply.accepted)
-                outcome = resolveJogOutcome(command, reply.accepted, lapsed)
-                if (!reply.accepted && command !is Command.Heartbeat && !lapsed) {
-                    notify(friendlyResult(code))
-                }
-                reply.accepted
-            }
-            Reply.Unauthorized -> {
-                unauthorized()
-                false
-            }
-            Reply.Timeout -> {
-                // The action may already have started on the device: never resend it.
-                needsRefresh = true
-                jogTracker.dropJog()
-                notify(msgTimeout(command.op))
-                false
-            }
-            is Reply.Failed -> {
-                // The action may already have reached the device: never resend it.
-                needsRefresh = true
-                jogTracker.dropJog()
-                notify(msgCommandFailed(command.op))
-                false
-            }
+    ): Boolean = when (reply) {
+        is Reply.State -> applyStateMutationReply(command, reply, generation, sentAt)
+        Reply.Unauthorized -> {
+            unauthorized()
+            false
         }
-        if (command is Command.Jog) {
-            jogTracker.applyOutcome(command.vector, outcome, sentAt)
+        Reply.Timeout -> {
+            // The action may already have started on the device: never resend it.
+            needsRefresh = true
+            jogTracker.dropJog()
+            notify(msgTimeout(command.op))
+            false
         }
-        return accepted
+        is Reply.Failed -> {
+            // The action may already have reached the device: never resend it.
+            needsRefresh = true
+            jogTracker.dropJog()
+            notify(msgCommandFailed(command.op))
+            false
+        }
     }
 
-    private fun resolveJogOutcome(command: Command, accepted: Boolean, lapsed: Boolean): JogOutcome = when {
-        accepted && (owned || (command is Command.Jog && command.vector.isZero)) -> JogOutcome.Accepted
+    private fun applyStateMutationReply(
+        command: Command,
+        reply: Reply.State,
+        generation: Int,
+        sentAt: Long,
+    ): Boolean {
+        val code = reply.state.resultCode
+        if (code != FirmwareCode.Invalid && code != FirmwareCode.Stale) {
+            lastMutationAt = sentAt
+        }
+        val lapsed = command is Command.Jog && jogTracker.isLapsedRenewal(command.vector, reply)
+        adopt(reply.state, command, generation, reply.accepted)
+        if (command is Command.Jog) {
+            jogTracker.applyOutcome(
+                command.vector,
+                resolveJogOutcome(command.vector, reply.accepted, lapsed),
+                sentAt,
+            )
+        }
+        if (!reply.accepted && command !is Command.Heartbeat && !lapsed) {
+            notify(friendlyResult(code))
+        }
+        return reply.accepted
+    }
+
+    private fun resolveJogOutcome(vector: JogVector, accepted: Boolean, lapsed: Boolean): JogOutcome = when {
+        accepted && (owned || vector.isZero) -> JogOutcome.Accepted
         lapsed && owned -> JogOutcome.LapsedRenewal
         else -> JogOutcome.Rejected
     }
@@ -374,6 +396,9 @@ class CamxSession(
         if (generation != stopGeneration) {
             needsRefresh = true // overtaken by a STOP; read fresh state instead
             return
+        }
+        if (command != null && command !is Command.Stop) {
+            mutationRevision++
         }
         val previous = known
         owned = when {
@@ -385,6 +410,7 @@ class CamxSession(
             command == null && next.seq != previous?.seq && next.seq != lastSentSeq -> false // foreign controller
             else -> true
         }
+        armUnconfirmed = false
         lastSentSeq = null
         if (next.epoch != seqExhaustedEpoch || next.seq < MAX_SEQ) {
             seqExhaustedEpoch = null
@@ -399,6 +425,7 @@ class CamxSession(
     private fun unauthorized() {
         link = Link.Unauthorized
         owned = false
+        armUnconfirmed = false
         jogTracker.dropJog()
         notify(MSG_UNAUTHORIZED)
     }
@@ -412,6 +439,8 @@ class CamxSession(
     private fun publish() {
         _state.value = SessionState(link, known, owned, jogTracker.isActive, pendingOp, notice)
     }
+
+    private data class StopToken(val generation: Int, val revision: Int)
 
     private companion object {
         const val NEVER = Long.MIN_VALUE / 4

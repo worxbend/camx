@@ -58,6 +58,7 @@ internal fun udpBeaconDatagrams(
     port: Int,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     acquireLock: () -> WifiManager.MulticastLock? = { null },
+    onBound: (Int) -> Unit = {},
 ): Flow<Datagram> = flow {
     var lock: WifiManager.MulticastLock? = null
     var socket: DatagramSocket? = null
@@ -86,6 +87,7 @@ internal fun udpBeaconDatagrams(
                     if (!isActive) return@coroutineScope
                     throw e
                 }
+                onBound(udpSocket.localPort)
                 val buffer = ByteArray(BEACON_MAX_BYTES * 2) // room to see (and drop) oversize packets
                 while (isActive) {
                     val packet = DatagramPacket(buffer, buffer.size)

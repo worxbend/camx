@@ -1,10 +1,11 @@
 package dev.camx.remote.app.ui
 
 import android.content.res.Configuration
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -19,8 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -37,17 +38,20 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.camx.remote.protocol.JOG_DEFAULT_DEAD_ZONE
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.shapeJog
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
@@ -61,6 +65,8 @@ private val CardinalDirections = listOf(
     Offset(-1f, 0f),
     Offset(1f, 0f),
 )
+
+private class SpringJobHolder(var job: Job? = null)
 
 /**
  * Circular jog pad. Drag maps to a normalized pan/tilt vector (x right = +pan, up = +tilt)
@@ -76,19 +82,14 @@ fun JogPad(
 ) {
     val haptics = LocalHapticFeedback.current
     val jog by rememberUpdatedState(onJog)
-    val knob = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val knobOffset = remember { mutableStateOf(Offset.Zero) }
     val animationScope = rememberCoroutineScope()
+    val springHolder = remember { SpringJobHolder() }
     val scheme = MaterialTheme.colorScheme
     val surfaceHigh = scheme.surfaceContainerHighest
     val surfaceLow = scheme.surfaceContainerLow
     val ringColor = scheme.outlineVariant
     val tickColor = scheme.outline
-
-    LaunchedEffect(enabled) {
-        if (!enabled && knob.value != Offset.Zero) {
-            knob.animateTo(Offset.Zero, KnobSpring)
-        }
-    }
 
     Box(
         modifier
@@ -119,7 +120,9 @@ fun JogPad(
                         var unit = (position - center) / radius
                         val length = hypot(unit.x, unit.y)
                         if (length > 1f) unit /= length
-                        animationScope.launch { knob.snapTo(unit) }
+                        springHolder.job?.cancel()
+                        springHolder.job = null
+                        knobOffset.value = unit
                         val vector = shapeJog(unit.x.toDouble(), -unit.y.toDouble())
                         if (!vector.isZero && !engaged) {
                             haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
@@ -137,9 +140,22 @@ fun JogPad(
                             follow(change.position)
                         }
                     } finally {
-                        // Lift, cancel, or disable: always brake and spring the knob back.
-                        animationScope.launch { knob.animateTo(Offset.Zero, KnobSpring) }
+                        // Lift, cancel, or disable: always brake immediately and spring the knob back.
                         jog(JogVector.Zero)
+                        val releaseOffset = knobOffset.value
+                        if (releaseOffset != Offset.Zero) {
+                            springHolder.job?.cancel()
+                            springHolder.job = animationScope.launch {
+                                animate(
+                                    typeConverter = Offset.VectorConverter,
+                                    initialValue = releaseOffset,
+                                    targetValue = Offset.Zero,
+                                    animationSpec = KnobSpring,
+                                ) { current, _ ->
+                                    knobOffset.value = current
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -189,7 +205,7 @@ fun JogPad(
                         for ((start, end) in cardinalTicks) {
                             drawLine(color = tickColor, start = start, end = end, strokeWidth = tickStrokeWidth)
                         }
-                        val knobCenter = centerOffset + knob.value * knobTravel
+                        val knobCenter = centerOffset + knobOffset.value * knobTravel
                         translate(left = knobCenter.x, top = knobCenter.y) {
                             drawCircle(color = shadowColor, radius = knobRadius, center = shadowOffset)
                             drawCircle(brush = knobBrush, radius = knobRadius, center = Offset.Zero)
@@ -203,14 +219,24 @@ fun JogPad(
                     }
                 },
         )
-        if (!enabled) {
+        if (!enabled && disabledHint.isNotEmpty()) {
             Text(
-                disabledHint,
-                style = MaterialTheme.typography.titleSmall,
+                text = disabledHint,
+                style = MaterialTheme.typography.labelMedium,
                 color = scheme.onSurface,
                 textAlign = TextAlign.Center,
-                // Sits below the knob so the two never overlap.
-                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 32.dp, vertical = 36.dp),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .background(
+                        color = scheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                        shape = MaterialTheme.shapes.medium,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    // Parent Box already exposes disabledHint via stateDescription.
+                    .clearAndSetSemantics {},
             )
         }
     }

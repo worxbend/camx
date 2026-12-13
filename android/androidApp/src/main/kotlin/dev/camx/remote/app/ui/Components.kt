@@ -1,11 +1,13 @@
 package dev.camx.remote.app.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -23,11 +25,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+
+private val DefaultGradientButtonPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
 
 /** Primary action in the champagne finish. */
 @Composable
-fun GradientButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+fun GradientButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = DefaultGradientButtonPadding,
+) {
     Box(
         modifier
             .defaultMinSize(minHeight = 52.dp)
@@ -35,10 +47,17 @@ fun GradientButton(text: String, onClick: () -> Unit, modifier: Modifier = Modif
             .clip(CircleShape)
             .background(ChampagneGradient)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 24.dp, vertical = 14.dp),
+            .padding(contentPadding),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = MaterialTheme.typography.labelLarge, color = OnChampagne)
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            color = OnChampagne,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -74,5 +93,63 @@ fun StatusPill(text: String, tone: Tone, modifier: Modifier = Modifier) {
         Box(Modifier.size(8.dp).background(dot, CircleShape))
         Spacer(Modifier.width(8.dp))
         Text(text, style = MaterialTheme.typography.labelMedium, color = scheme.onSurface)
+    }
+}
+
+@Preview(name = "GradientButton Light", showBackground = true)
+@Preview(name = "GradientButton Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun GradientButtonPreview() {
+    CamxTheme {
+        Surface {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                GradientButton(text = "Arm", onClick = {})
+                GradientButton(text = "Connect", onClick = {}, enabled = false)
+            }
+        }
+    }
+}
+
+@Preview(name = "SectionCard Light", showBackground = true)
+@Preview(name = "SectionCard Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun SectionCardPreview() {
+    CamxTheme {
+        Surface {
+            SectionCard(modifier = Modifier.padding(16.dp)) {
+                Text("Camera status", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Open-loop estimate from the last reference.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Preview(name = "StatusPill Light", showBackground = true)
+@Preview(name = "StatusPill Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun StatusPillPreview() {
+    CamxTheme {
+        Surface {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatusPill("At rest", Tone.Neutral)
+                    StatusPill("Armed", Tone.Good)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatusPill("No reference", Tone.Warn)
+                    StatusPill("STOP latched", Tone.Bad)
+                }
+            }
+        }
     }
 }

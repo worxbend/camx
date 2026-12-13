@@ -1,6 +1,9 @@
 package dev.camx.remote.client
 
+import dev.camx.remote.protocol.isValidBracketlessIpv6
+import dev.camx.remote.protocol.isValidIpv4
 import dev.camx.remote.protocol.parseDeviceState
+import dev.camx.remote.protocol.parsePort
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.network.sockets.ConnectTimeoutException
@@ -26,8 +29,11 @@ import kotlinx.coroutines.CancellationException
 
 const val REQUEST_TIMEOUT_MS = 2_000L
 const val API_TOKEN_MAX_BYTES = 512
+const val MAX_COMMAND_BYTES = 768
 
 internal const val MAX_RESPONSE_BYTES = 32 * 1024
+private const val MAX_HOSTNAME_LENGTH = 253
+private const val MAX_HOST_LABEL_LENGTH = 63
 
 /**
  * Valid API tokens are non-empty, at most [API_TOKEN_MAX_BYTES] bytes, and contain only
@@ -59,15 +65,21 @@ class CamxClient(
     private val token: String,
 ) : CamxTransport {
     private val normalizedBaseUrl = baseUrl.trimEnd('/')
+    private val hasValidBaseUrl = isValidBaseUrl(normalizedBaseUrl)
 
     override suspend fun readState(): Reply = exchange {
         http.prepareGet("$normalizedBaseUrl/api/state") { auth() }
     }
 
-    override suspend fun command(body: String): Reply = exchange {
-        http.preparePost("$normalizedBaseUrl/api/command") {
-            auth()
-            setBody(TextContent(body, ContentType.Application.Json))
+    override suspend fun command(body: String): Reply {
+        if (!isValidCommandBody(body)) {
+            return Reply.Failed("Invalid command payload", FailureKind.InvalidRequest)
+        }
+        return exchange {
+            http.preparePost("$normalizedBaseUrl/api/command") {
+                auth()
+                setBody(TextContent(body, ContentType.Application.Json))
+            }
         }
     }
 
@@ -77,6 +89,7 @@ class CamxClient(
     }
 
     private suspend fun exchange(prepare: suspend () -> HttpStatement): Reply {
+        if (!hasValidBaseUrl) return Reply.Failed("Invalid camera address", FailureKind.InvalidRequest)
         if (!isValidApiToken(token)) return Reply.Unauthorized
         return try {
             prepare().execute { response -> parseReply(response) }
@@ -129,3 +142,59 @@ class CamxClient(
         return buffer.decodeToString(startIndex = 0, endIndex = total)
     }
 }
+
+private fun isValidCommandBody(body: String): Boolean =
+    body.isNotEmpty() &&
+        body.length <= MAX_COMMAND_BYTES &&
+        '\u0000' !in body &&
+        body.encodeToByteArray().size <= MAX_COMMAND_BYTES
+
+private fun isValidBaseUrl(normalizedBaseUrl: String): Boolean {
+    if (normalizedBaseUrl.isEmpty() || !normalizedBaseUrl.all { it in '!'..'~' }) return false
+    val schemeEnd = normalizedBaseUrl.indexOf("://")
+    if (schemeEnd <= 0) return false
+    val scheme = normalizedBaseUrl.substring(0, schemeEnd)
+    if (!scheme.equals("http", ignoreCase = true) && !scheme.equals("https", ignoreCase = true)) return false
+    val authority = normalizedBaseUrl.substring(schemeEnd + 3)
+    if (authority.isEmpty()) return false
+    if (authority.any { it == '/' || it == '?' || it == '#' || it == '@' || it == '\\' }) return false
+    return isValidAuthority(authority)
+}
+
+private fun isValidAuthority(authority: String): Boolean {
+    if (authority.startsWith('[')) {
+        val closeBracket = authority.indexOf(']')
+        if (closeBracket <= 1) return false
+        val ipv6Host = authority.substring(1, closeBracket)
+        if (!isValidBracketlessIpv6(ipv6Host)) return false
+        val remainder = authority.substring(closeBracket + 1)
+        return remainder.isEmpty() || (remainder.startsWith(':') && parsePort(remainder.substring(1)) != null)
+    }
+    if ('[' in authority || ']' in authority) return false
+    val colon = authority.indexOf(':')
+    val host = if (colon < 0) {
+        authority
+    } else {
+        if (authority.indexOf(':', colon + 1) >= 0) return false
+        if (parsePort(authority.substring(colon + 1)) == null) return false
+        authority.substring(0, colon)
+    }
+    return isValidHostNameOrIpv4(host)
+}
+
+private fun isValidHostNameOrIpv4(host: String): Boolean {
+    if (host.isEmpty() || host.length > MAX_HOSTNAME_LENGTH) return false
+    val labels = host.split('.')
+    if (labels.any { it.isEmpty() || it.length > MAX_HOST_LABEL_LENGTH }) return false
+    val validLabels = labels.all { label ->
+        label.first().isAsciiAlnum() &&
+            label.last().isAsciiAlnum() &&
+            label.all { it.isAsciiAlnum() || it == '-' }
+    }
+    if (!validLabels) return false
+    // Numeric-only labels must satisfy strict IPv4 octet bounds rather than passing as DNS labels.
+    return if (labels.all { label -> label.all { it in '0'..'9' } }) isValidIpv4(host) else true
+}
+
+private fun Char.isAsciiAlnum(): Boolean =
+    this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'

@@ -2,13 +2,17 @@ package dev.camx.remote
 
 import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.FailureKind
+import dev.camx.remote.client.MAX_COMMAND_BYTES
 import dev.camx.remote.client.Reply
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.MAX_SEQ
+import dev.camx.remote.protocol.MotionScales
 import dev.camx.remote.session.CamxSession
 import dev.camx.remote.session.Link
+import dev.camx.remote.session.MSG_NOT_OWNED
+import dev.camx.remote.session.MSG_OFFLINE
 import dev.camx.remote.session.MSG_SEQ_EXHAUSTED
 import dev.camx.remote.session.MSG_STOP_UNCONFIRMED
 import dev.camx.remote.session.MSG_UNAUTHORIZED
@@ -17,9 +21,13 @@ import dev.camx.remote.session.SessionTiming
 import dev.camx.remote.session.friendlyResult
 import dev.camx.remote.session.msgCommandFailed
 import dev.camx.remote.session.msgTimeout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -815,5 +823,651 @@ class SessionTest {
         )
         assertEquals(friendlyResult("timing_fault"), friendlyResult(FirmwareCode.TimingFault))
         assertEquals("Camera answered \"custom\".", friendlyResult("custom"))
+    }
+
+    @Test
+    fun cancelledArmRetainsEmergencyStopUntilFreshStateOrStop() = runTest {
+        val camera = FakeCamera()
+        val armGate = CompletableDeferred<Reply>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "arm") return armGate.await()
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+
+        val armJob = launch { session.send(Command.Arm) }
+        runCurrent()
+        armJob.cancel()
+        runCurrent()
+        assertNull(session.state.value.pendingOp)
+        assertTrue(session.needsEmergencyStop(), "cancelled Arm may have reached the device")
+
+        // Fresh state adoption clears the unconfirmed-arm latch.
+        advanceTimeBy(60)
+        assertFalse(session.needsEmergencyStop())
+
+        // Backgrounding before refresh must still send STOP for a cancelled Arm.
+        val armJob2 = launch { session.send(Command.Arm) }
+        runCurrent()
+        armJob2.cancel()
+        runCurrent()
+        assertTrue(session.needsEmergencyStop())
+        session.onBackground()
+        runCurrent()
+        assertTrue(camera.stopped)
+        assertFalse(session.needsEmergencyStop())
+    }
+
+    @Test
+    fun timedOutAndFailedArmRetainEmergencyStopUntilAdoptedOrStopped() = runTest {
+        val camera = FakeCamera()
+        var failReads = false
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply =
+                if (failReads) Reply.Failed("Offline", FailureKind.Network) else camera.readState()
+
+            override suspend fun command(body: String): Reply = camera.command(body)
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+
+        // Timed-out Arm keeps needsEmergencyStop() true while reads fail, then clears on adoption.
+        failReads = true
+        camera.scripted += Reply.Timeout
+        assertFalse(session.send(Command.Arm))
+        assertTrue(session.needsEmergencyStop())
+        advanceTimeBy(200)
+        assertTrue(session.needsEmergencyStop(), "failed refresh must not clear unconfirmed Arm")
+
+        failReads = false
+        advanceTimeBy(800)
+        assertEquals(Link.Online, session.state.value.link)
+        assertFalse(session.needsEmergencyStop())
+
+        // Failed Arm keeps needsEmergencyStop() true until STOP confirms.
+        camera.scripted += Reply.Failed("Connection reset", FailureKind.Network)
+        assertFalse(session.send(Command.Arm))
+        assertTrue(session.needsEmergencyStop())
+
+        session.stopAndAwait()
+        assertTrue(camera.stopped)
+        assertFalse(session.needsEmergencyStop())
+    }
+
+    @Test
+    fun cancelledInFlightStopRetainsEmergencyStopForTeardown() = runTest {
+        val camera = FakeCamera()
+        val firstStopGate = CompletableDeferred<Reply>()
+        var stopCalls = 0
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "stop" && ++stopCalls == 1) return firstStopGate.await()
+                return camera.command(body)
+            }
+        }
+        val sessionScope = CoroutineScope(coroutineContext + SupervisorJob())
+        val session = CamxSession(transport, sessionScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+
+        // Background launches stop() on sessionScope; cancelling sessionScope aborts it mid-flight.
+        session.onBackground()
+        runCurrent()
+        assertEquals(1, stopCalls)
+        sessionScope.cancel()
+        runCurrent()
+        assertTrue(session.needsEmergencyStop(), "aborted STOP must keep emergency-stop latch set")
+
+        // Teardown recovery completes STOP on a surviving caller coroutine.
+        session.stopAndAwait()
+        assertEquals(2, stopCalls)
+        assertTrue(camera.stopped)
+        assertFalse(session.needsEmergencyStop())
+    }
+
+    @Test
+    fun cancelledStopAndAwaitRetainsEmergencyStop() = runTest {
+        val camera = FakeCamera()
+        val firstStopGate = CompletableDeferred<Reply>()
+        var stopCalls = 0
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "stop" && ++stopCalls == 1) return firstStopGate.await()
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+
+        val stopJob = launch { session.stopAndAwait() }
+        runCurrent()
+        stopJob.cancel()
+        runCurrent()
+        assertTrue(session.needsEmergencyStop())
+
+        session.stopAndAwait()
+        assertTrue(camera.stopped)
+        assertFalse(session.needsEmergencyStop())
+    }
+
+    @Test
+    fun onlineToOfflineFastFailureBacksOffBlocksOfflineMutationsAndRefreshesBeforeSend() = runTest {
+        val camera = FakeCamera()
+        var failReads = false
+        var offlineReadCount = 0
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply {
+                if (failReads) {
+                    offlineReadCount++
+                    return Reply.Failed("No route to host", FailureKind.Network)
+                }
+                return camera.readState()
+            }
+
+            override suspend fun command(body: String): Reply = camera.command(body)
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        assertEquals(Link.Online, session.state.value.link)
+        camera.log.clear()
+
+        // Transition Online -> Offline on fast network error.
+        failReads = true
+        advanceTimeBy(750)
+        assertEquals(Link.Offline, session.state.value.link)
+        assertEquals(1, offlineReadCount)
+
+        // While offline: enforce pollMs backoff (700 ms) and send zero heartbeat or jog POSTs.
+        offlineReadCount = 0
+        camera.log.clear()
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(2_100)
+        assertEquals(3, offlineReadCount, "expected strict pollMs backoff instead of 50 ms storm")
+        assertTrue(camera.commands("heartbeat").isEmpty(), "must not send heartbeat while offline")
+        assertTrue(camera.commands("jog").isEmpty(), "must not send jog while offline")
+
+        // send() while offline refreshes first and does not send the mutation when still offline.
+        session.setJog(JogVector.Zero)
+        assertFalse(session.send(Command.Center))
+        assertEquals(4, offlineReadCount)
+        assertTrue(camera.commands("center").isEmpty())
+
+        // Once reachable again, send() refreshes state before mutating.
+        failReads = false
+        camera.log.clear()
+        assertTrue(session.send(Command.Center))
+        assertEquals(listOf("GET", "center"), camera.ops)
+    }
+
+    @Test
+    fun sendWhileUnauthorizedIssuesZeroHttpRequests() = runTest {
+        var calls = 0
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = Reply.Unauthorized.also { calls++ }
+            override suspend fun command(body: String): Reply = Reply.Unauthorized.also { calls++ }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertEquals(Link.Unauthorized, session.state.value.link)
+        assertEquals(1, calls)
+
+        assertFalse(session.send(Command.Arm))
+        assertFalse(session.send(Command.Disarm))
+        assertEquals(1, calls, "unauthorized session must not issue HTTP calls on send()")
+    }
+
+    @Test
+    fun lateStopReplyAfterStartCannotClobberStateOrNotify() = runTest {
+        val camera = FakeCamera()
+        val gates = ArrayDeque<CompletableDeferred<Reply>>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "stop" && gates.isNotEmpty()) return gates.removeFirst().await()
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+
+        // Cycle 1: stale Timeout reply from prior lifecycle must not emit MSG_STOP_UNCONFIRMED.
+        val timeoutGate = CompletableDeferred<Reply>()
+        gates += timeoutGate
+        session.onBackground()
+        runCurrent()
+
+        session.start()
+        runCurrent()
+        camera.log.clear()
+        timeoutGate.complete(Reply.Timeout)
+        runCurrent()
+        assertNull(session.state.value.notice)
+        assertFalse(assertNotNull(session.state.value.device).stopped)
+        advanceTimeBy(60)
+        assertEquals("GET", camera.ops.firstOrNull())
+
+        // Cycle 2: stale Reply.State from prior lifecycle must not clobber fresh state.
+        assertTrue(session.send(Command.Disarm))
+        assertTrue(session.send(Command.Reference(0.0, 0.0)))
+        assertTrue(session.send(Command.Arm))
+        val staleStopped = camera.state("ok").copy(stopped = true, armed = false, epoch = camera.epoch + 1, seq = 0)
+        val stateGate = CompletableDeferred<Reply>()
+        gates += stateGate
+        session.onBackground()
+        runCurrent()
+
+        session.start()
+        runCurrent()
+        assertFalse(assertNotNull(session.state.value.device).stopped)
+        camera.log.clear()
+        stateGate.complete(Reply.State(200, staleStopped))
+        runCurrent()
+        assertFalse(assertNotNull(session.state.value.device).stopped)
+        advanceTimeBy(60)
+        assertEquals("GET", camera.ops.firstOrNull())
+    }
+
+    @Test
+    fun lateStopReplyAfterPostStopDisarmOrReferenceCannotClobberStateOrNotify() = runTest {
+        val camera = FakeCamera()
+        val gates = ArrayDeque<CompletableDeferred<Reply>>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "stop" && gates.isNotEmpty()) return gates.removeFirst().await()
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+
+        // STOP #1 stalls; user subsequently runs Disarm and Reference.
+        val stateGate = CompletableDeferred<Reply>()
+        gates += stateGate
+        session.stop()
+        runCurrent()
+        val staleStopped = camera.state("ok").copy(stopped = true, armed = false, epoch = camera.epoch + 1, seq = 0)
+
+        assertTrue(session.send(Command.Disarm))
+        assertTrue(session.send(Command.Reference(15.0, -5.0)))
+        val expectedEpoch = assertNotNull(session.state.value.device).epoch
+        camera.log.clear()
+
+        stateGate.complete(Reply.State(200, staleStopped))
+        runCurrent()
+        val device = assertNotNull(session.state.value.device)
+        assertFalse(device.stopped, "late STOP reply must not roll back post-STOP Reference")
+        assertEquals(expectedEpoch, device.epoch)
+        assertEquals(15.0, device.pan.degrees)
+        assertNull(session.state.value.notice)
+        advanceTimeBy(60)
+        assertEquals("GET", camera.ops.firstOrNull())
+
+        // STOP #2 stalls and times out after a newer Disarm: must not post MSG_STOP_UNCONFIRMED.
+        val timeoutGate = CompletableDeferred<Reply>()
+        gates += timeoutGate
+        session.stop()
+        runCurrent()
+        assertTrue(session.send(Command.Disarm))
+        camera.log.clear()
+
+        timeoutGate.complete(Reply.Timeout)
+        runCurrent()
+        assertNull(session.state.value.notice, "overtaken STOP timeout must not emit MSG_STOP_UNCONFIRMED")
+        advanceTimeBy(60)
+        assertEquals("GET", camera.ops.firstOrNull())
+    }
+
+    @Test
+    fun fingerReleaseDuringInFlightTimedOutJogAllowsImmediateNextDrag() = runTest {
+        val camera = FakeCamera()
+        val jogGate = CompletableDeferred<Reply>()
+        var blockFirstJog = true
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "jog" && blockFirstJog) {
+                    blockFirstJog = false
+                    return jogGate.await()
+                }
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        camera.log.clear()
+
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(160) // first jog is now suspended in flight (past 120 ms settle)
+        assertFalse(blockFirstJog, "first jog must be in flight before finger release")
+        session.setJog(JogVector.Zero) // user lifts finger before timeout arrives
+        jogGate.complete(Reply.Timeout)
+        runCurrent()
+        advanceTimeBy(60) // refresh completes
+
+        // Next fresh drag must start immediately without requiring a second release.
+        session.setJog(JogVector(0.6, 0.0))
+        advanceTimeBy(200)
+        assertTrue(camera.commands("jog").any { it.requireString("pan") == "0.6" })
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun fingerReleaseDuringInFlight409JogAllowsImmediateNextDrag() = runTest {
+        val camera = FakeCamera()
+        val jogGate = CompletableDeferred<Reply>()
+        var blockFirstJog = true
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "jog" && blockFirstJog) {
+                    blockFirstJog = false
+                    return jogGate.await()
+                }
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        camera.log.clear()
+
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(160) // first jog is now suspended in flight (past 120 ms settle)
+        assertFalse(blockFirstJog, "first jog must be in flight before finger release")
+        session.setJog(JogVector.Zero) // user lifts finger before 409 reply arrives
+        jogGate.complete(Reply.State(409, camera.state("busy")))
+        runCurrent()
+
+        // Next fresh drag must start immediately without latching jogBlocked.
+        session.setJog(JogVector(0.6, 0.0))
+        advanceTimeBy(200)
+        assertTrue(camera.commands("jog").any { it.requireString("pan") == "0.6" })
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun unownedMovementCommandsAreRejectedWithoutNetworkCalls() = runTest {
+        val camera = FakeCamera(armed = true, referenced = true)
+        val session = session(camera)
+        assertFalse(session.state.value.owned)
+        camera.log.clear()
+
+        assertFalse(session.send(Command.Center))
+        val centerNotice = assertNotNull(session.state.value.notice)
+        assertEquals(MSG_NOT_OWNED, centerNotice.text)
+        assertTrue(camera.commands().isEmpty())
+
+        assertFalse(session.send(Command.PresetMove(0)))
+        val presetNotice = assertNotNull(session.state.value.notice)
+        assertEquals(MSG_NOT_OWNED, presetNotice.text)
+        assertTrue(presetNotice.id > centerNotice.id)
+        assertTrue(camera.commands().isEmpty())
+
+        assertFalse(session.send(Command.Jog(JogVector(0.5, 0.0))))
+        assertEquals(presetNotice.id, session.state.value.notice?.id, "unowned Jog drops silently without notice")
+        assertFalse(session.state.value.jogActive)
+        assertTrue(camera.commands().isEmpty())
+
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(300)
+        assertFalse(session.state.value.jogActive)
+        assertTrue(camera.commands("jog").isEmpty())
+    }
+
+    @Test
+    fun foreignControllerEpochRotationAndStaleRepliesDropOwnershipCorrectly() = runTest {
+        // Epoch rotation observed on poll drops ownership.
+        val epochCamera = FakeCamera()
+        val epochSession = armed(epochCamera)
+        epochCamera.epoch += 1
+        epochCamera.seq = 0
+        advanceTimeBy(800)
+        assertFalse(epochSession.state.value.owned)
+        assertEquals(epochCamera.epoch, epochSession.state.value.device?.epoch)
+
+        // 409 stale on user mutation (Center) drops ownership and emits friendlyResult(Stale).
+        val staleCenterCamera = FakeCamera()
+        val staleCenterSession = armed(staleCenterCamera)
+        staleCenterCamera.seq += 5
+        assertFalse(staleCenterSession.send(Command.Center))
+        assertFalse(staleCenterSession.state.value.owned)
+        assertEquals(friendlyResult(FirmwareCode.Stale), staleCenterSession.state.value.notice?.text)
+
+        // 409 stale on Heartbeat drops ownership silently without emitting a notice.
+        val staleHeartbeatCamera = FakeCamera()
+        val staleHeartbeatSession = armed(
+            staleHeartbeatCamera,
+            timing = SessionTiming(pollMs = 5_000, heartbeatMs = 500),
+        )
+        staleHeartbeatCamera.seq += 5
+        advanceTimeBy(600)
+        assertFalse(staleHeartbeatSession.state.value.owned)
+        assertNull(staleHeartbeatSession.state.value.notice)
+        assertEquals(1, staleHeartbeatCamera.commands("heartbeat").size)
+    }
+
+    @Test
+    fun midSessionUnauthorizedOnMutationAndStopHaltsSession() = runTest {
+        val mutationCamera = FakeCamera()
+        val mutationSession = armed(mutationCamera)
+        mutationCamera.scripted += Reply.Unauthorized
+        assertFalse(mutationSession.send(Command.Center))
+        assertEquals(Link.Unauthorized, mutationSession.state.value.link)
+        assertFalse(mutationSession.state.value.owned)
+        assertEquals(MSG_UNAUTHORIZED, mutationSession.state.value.notice?.text)
+        val mutationCalls = mutationCamera.log.size
+        advanceTimeBy(3_000)
+        assertEquals(mutationCalls, mutationCamera.log.size)
+
+        val stopCamera = FakeCamera()
+        val stopSession = armed(stopCamera)
+        stopCamera.scripted += Reply.Unauthorized
+        stopSession.stopAndAwait()
+        assertEquals(Link.Unauthorized, stopSession.state.value.link)
+        assertFalse(stopSession.state.value.owned)
+        assertEquals(MSG_UNAUTHORIZED, stopSession.state.value.notice?.text)
+        val stopCalls = stopCamera.log.size
+        advanceTimeBy(3_000)
+        assertEquals(stopCalls, stopCamera.log.size)
+    }
+
+    @Test
+    fun closeThenStartRestartsSessionWithoutAutoArming() = runTest {
+        val camera = FakeCamera()
+        val session = armed(camera)
+        assertTrue(camera.armed)
+        assertTrue(session.state.value.owned)
+
+        session.close()
+        camera.log.clear()
+        advanceTimeBy(3_000)
+        assertTrue(camera.log.isEmpty())
+
+        session.start()
+        runCurrent()
+        assertEquals(Link.Online, session.state.value.link)
+        assertTrue(camera.armed)
+        assertFalse(session.state.value.owned, "restarted session must never auto-arm")
+
+        camera.log.clear()
+        advanceTimeBy(3_000)
+        assertTrue(camera.ops.isNotEmpty() && camera.ops.all { it == "GET" })
+    }
+
+    @Test
+    fun offlineToOnlineRecoveryAndSendWhileOfflineNotice() = runTest {
+        val camera = FakeCamera()
+        var failReads = true
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply =
+                if (failReads) Reply.Failed("No route to host", FailureKind.Network) else camera.readState()
+
+            override suspend fun command(body: String): Reply = camera.command(body)
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        val notices = mutableListOf<Notice>()
+        val collector = backgroundScope.launch { session.notices.collect { notices += it } }
+        session.start()
+        runCurrent()
+        assertEquals(Link.Offline, session.state.value.link)
+        assertEquals(listOf(MSG_OFFLINE), notices.map { it.text })
+
+        // send() while already Offline refreshes, fails, and notifies MSG_OFFLINE again.
+        assertFalse(session.send(Command.Arm))
+        runCurrent()
+        assertEquals(listOf(MSG_OFFLINE, MSG_OFFLINE), notices.map { it.text })
+        assertTrue(camera.commands().isEmpty())
+
+        // Periodic poll recovers Offline -> Online once camera becomes reachable.
+        failReads = false
+        advanceTimeBy(750)
+        assertEquals(Link.Online, session.state.value.link)
+        assertNotNull(session.state.value.device)
+        assertTrue(session.send(Command.Arm))
+        assertTrue(session.state.value.owned)
+        collector.cancel()
+    }
+
+    @Test
+    fun seqExhaustionRecoversViaStopReferenceAndArm() = runTest {
+        // Armed exhaustion requires stop -> disarm -> reference -> arm.
+        val armedCamera = FakeCamera(seq = MAX_SEQ - 1)
+        val armedSession = armed(armedCamera)
+        assertFalse(armedSession.send(Command.Center))
+        assertFalse(armedSession.state.value.owned)
+        assertEquals(MSG_SEQ_EXHAUSTED, armedSession.state.value.notice?.text)
+
+        armedSession.stopAndAwait()
+        assertTrue(armedSession.send(Command.Disarm))
+        assertTrue(armedSession.send(Command.Reference(0.0, 0.0)))
+        assertTrue(armedSession.send(Command.Arm))
+        assertTrue(armedSession.state.value.owned)
+        assertEquals(1L, armedCamera.seq)
+
+        // Disarmed exhaustion recovers directly via stop -> reference -> arm.
+        val disarmedCamera = FakeCamera(armed = false, seq = MAX_SEQ)
+        val disarmedSession = session(disarmedCamera)
+        assertFalse(disarmedSession.send(Command.Arm))
+        assertEquals(MSG_SEQ_EXHAUSTED, disarmedSession.state.value.notice?.text)
+
+        disarmedSession.stopAndAwait()
+        assertTrue(disarmedSession.send(Command.Reference(0.0, 0.0)))
+        assertTrue(disarmedSession.send(Command.Arm))
+        assertTrue(disarmedSession.state.value.owned)
+        assertEquals(1L, disarmedCamera.seq)
+    }
+
+    @Test
+    fun cancelledStopAndAwaitPropagatesCancellationAndTriggersImmediateRefresh() = runTest {
+        val camera = FakeCamera()
+        val stopGate = CompletableDeferred<Reply>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                if (op == "stop") return stopGate.await()
+                return camera.command(body)
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        camera.log.clear()
+
+        val stopDeferred = async { session.stopAndAwait() }
+        runCurrent()
+        stopDeferred.cancel()
+        assertFailsWith<CancellationException> { stopDeferred.await() }
+        assertTrue(session.needsEmergencyStop())
+
+        // Cancelled STOP must set needsRefresh so the next tick reads state immediately (< pollMs).
+        advanceTimeBy(60)
+        assertEquals("GET", camera.ops.firstOrNull())
+    }
+
+    @Test
+    fun sendRejectsCommandStopWithIllegalArgumentException() = runTest {
+        val camera = FakeCamera()
+        val session = session(camera)
+        camera.log.clear()
+        assertFailsWith<IllegalArgumentException> { session.send(Command.Stop) }
+        assertTrue(camera.commands().isEmpty())
+    }
+
+    @Test
+    fun fakeCameraEnforcesStrictWireDialectAndMotionScales() = runTest {
+        val camera = FakeCamera(epoch = 10, seq = 0)
+        suspend fun assertInvalid(raw: String) {
+            val reply = camera.command(raw) as Reply.State
+            assertEquals(400, reply.httpStatus, "body=$raw")
+            assertEquals(FirmwareCode.Invalid, reply.state.resultCode, "body=$raw")
+        }
+
+        // > 768 UTF-8 bytes
+        assertInvalid("""{"op":"arm","epoch":10,"seq":1,"pad":"${"a".repeat(MAX_COMMAND_BYTES)}"}""")
+        // > 24 fields
+        val tooManyFields = (1..25).joinToString(",") { "\"k$it\":$it" }
+        assertInvalid("""{"op":"arm",$tooManyFields}""")
+        // Nested object / array / null
+        assertInvalid("""{"op":"arm","epoch":10,"seq":1,"extra":{"nested":1}}""")
+        assertInvalid("""{"op":"arm","epoch":10,"seq":1,"extra":[1,2]}""")
+        assertInvalid("""{"op":"arm","epoch":10,"seq":1,"extra":null}""")
+        // Backslash escape in string
+        assertInvalid("""{"op":"preset_save","epoch":10,"seq":1,"slot":0,"name":"a\nb"}""")
+        // Unknown key per op
+        assertInvalid("""{"op":"arm","epoch":10,"seq":1,"unknown":1}""")
+        assertInvalid("""{"op":"stop","unknown":1}""")
+        // String-typed epoch/op fail before consuming seq.
+        assertInvalid("""{"op":"arm","epoch":"10","seq":1}""")
+        assertInvalid("""{"op":123,"epoch":10,"seq":1}""")
+        assertEquals(0L, camera.seq, "pre-dispatch rejections must not advance seq")
+
+        // Handler-level type rejections (string number, non-string name) return 400 invalid.
+        assertInvalid("""{"op":"reference","epoch":10,"seq":1,"pan":"0","tilt":0}""")
+        assertInvalid("""{"op":"preset_save","epoch":10,"seq":2,"slot":0,"name":42}""")
+
+        // Motion validation & persistence
+        assertInvalid("""{"op":"motion","epoch":10,"seq":3}""")
+        assertInvalid("""{"op":"motion","epoch":10,"seq":4,"speed":"0.5"}""")
+        val outOfRange = camera.command("""{"op":"motion","epoch":10,"seq":5,"speed":0.04,"accel":0.5}""") as Reply.State
+        assertEquals(400, outOfRange.httpStatus)
+        assertEquals(FirmwareCode.Range, outOfRange.state.resultCode)
+        assertEquals(MotionScales(1.0, 1.0, 1.0), camera.motion)
+
+        val updated = camera.command("""{"op":"motion","epoch":10,"seq":6,"speed":0.5,"accel":0.75,"jerk":0.25}""") as Reply.State
+        assertTrue(updated.accepted)
+        assertEquals(MotionScales(speed = 0.5, accel = 0.75, jerk = 0.25), updated.state.motion)
+        val readBack = camera.readState() as Reply.State
+        assertEquals(MotionScales(speed = 0.5, accel = 0.75, jerk = 0.25), readBack.state.motion)
     }
 }

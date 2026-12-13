@@ -1,6 +1,8 @@
 import java.io.File
 import java.io.StringReader
 import java.util.Properties
+import org.gradle.api.GradleException
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
@@ -34,15 +36,31 @@ private fun parseReleaseSigning(propertiesText: String, propertiesFile: File): R
     )
 }
 
-// Release signing, kept outside the repository. Missing file: release stays unsigned (CI ships debug).
-private val signingPathProvider = providers.environmentVariable("CAMX_SIGNING")
-    .map(String::trim)
-    .filter(String::isNotEmpty)
-    .orElse(providers.systemProperty("user.home").map { "$it/.android/camx-release.properties" })
-private val signingFileProvider = layout.file(signingPathProvider.map(::File))
-private val releaseSigning = providers.fileContents(signingFileProvider).asText.orNull?.let { text ->
-    parseReleaseSigning(text, signingFileProvider.get().asFile)
+// Keep release credentials outside the repo; fail fast on explicit CAMX_SIGNING, stay unsigned if optional default is absent.
+private fun loadReleaseSigning(): ReleaseSigning? {
+    val explicitSigningPath = providers.environmentVariable("CAMX_SIGNING")
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .orNull
+    if (explicitSigningPath != null) {
+        val candidate = File(explicitSigningPath)
+        val signingFile = if (candidate.isAbsolute) {
+            candidate
+        } else {
+            rootProject.layout.projectDirectory.asFile.resolve(candidate)
+        }
+        val propertiesText = providers.fileContents(layout.file(providers.provider { signingFile })).asText.orNull
+            ?: throw GradleException("CAMX_SIGNING points to a missing or unreadable file: ${signingFile.path}")
+        return parseReleaseSigning(propertiesText, signingFile)
+    }
+    val defaultFile = layout.file(
+        providers.systemProperty("user.home").map { File(it, ".android/camx-release.properties") },
+    )
+    val propertiesText = providers.fileContents(defaultFile).asText.orNull ?: return null
+    return parseReleaseSigning(propertiesText, defaultFile.get().asFile)
 }
+
+private val releaseSigning = loadReleaseSigning()
 
 android {
     namespace = "dev.camx.remote.app"
@@ -51,7 +69,7 @@ android {
     defaultConfig {
         applicationId = "dev.camx.remote"
         minSdk = libs.versions.minSdk.get().toInt()
-        targetSdk = libs.versions.compileSdk.get().toInt()
+        targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 2
         versionName = "0.8.0"
     }
@@ -81,10 +99,26 @@ android {
 
     buildFeatures { compose = true }
 
+    packaging {
+        resources {
+            // Drop JVM-only coroutine debug probe and GraalVM native-image metadata unused on Android.
+            excludes += setOf(
+                "DebugProbesKt.bin",
+                "META-INF/native-image/**",
+            )
+        }
+    }
+
     lint {
         checkDependencies = true
         abortOnError = true
         checkReleaseBuilds = true
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

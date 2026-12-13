@@ -16,13 +16,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 val Champagne = Color(0xFFC9A36A)
-val Bronze = Color(0xFF8C6A3F)
+private val ChampagneDeep = Color(0xFFA88450)
+val Bronze = Color(0xFF7D5D34)
 val OnChampagne = Color(0xFF1E160A)
 val LensCenter = Color(0xFF16171A)
 val StopRed = Color(0xFFD7392E)
 val Amber = Color(0xFFC98A1B)
 const val DISABLED_ALPHA = 0.45f
-val ChampagneGradient = Brush.linearGradient(listOf(Champagne, Bronze))
+// Dark stop stays above 5:1 contrast against OnChampagne across the full GradientButton surface.
+val ChampagneGradient = Brush.linearGradient(listOf(Champagne, ChampagneDeep))
 
 private val Light = lightColorScheme(
     primary = Bronze,
@@ -93,9 +95,6 @@ private val CamxType = base.copy(
 val NumericHeadlineStyle: TextStyle = CamxType.headlineMedium.copy(fontFeatureSettings = "tnum")
 val NumericTitleSmallStyle: TextStyle = CamxType.titleSmall.copy(fontFeatureSettings = "tnum")
 val NumericLabelSmallStyle: TextStyle = CamxType.labelSmall.copy(fontFeatureSettings = "tnum")
-
-/** Tabular figures so live angle readouts do not jitter. */
-val NumericStyle: TextStyle = NumericHeadlineStyle
 
 @Composable
 fun CamxTheme(

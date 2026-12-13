@@ -100,4 +100,68 @@ class BeaconTest {
         assertNull(parse(valid.replace("\"camx-mini\"", "\"${"a".repeat(65)}\"")))
         assertNotNull(parse(valid.replace("\"camx-mini\"", "\"${"a".repeat(64)}\"")))
     }
+
+    @Test
+    fun validatesSourceHostForIpv4AndCleanBracketlessIpv6() {
+        val validHosts = listOf(
+            "192.168.1.40",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "2001:db8::1",
+            "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+            "FE80::ABCD",
+        )
+        for (host in validHosts) {
+            val beacon = assertNotNull(parseBeacon(valid.encodeToByteArray(), host), "expected valid host: $host")
+            assertEquals(host, beacon.host)
+        }
+
+        val invalidHosts = listOf(
+            "",
+            "   ",
+            "192.168.1.256",
+            "01.0.0.1",
+            "camx.local",
+            "192.168.1.40/evil",
+            "192.168.1.40?token=1",
+            "192.168.1.40#frag",
+            "user@192.168.1.40",
+            "192.168.1.40:80",
+            " 192.168.1.40",
+            "192.168.1.40\n",
+            "[fe80::1]",
+            "fe80::1%eth0",
+            "fe80::1/64",
+            "fe80::g",
+            ":",
+            ":::",
+            "1::2::3",
+            "1:2:3:4:5:6:7:8:9",
+            "12345::1",
+        )
+        for (host in invalidHosts) {
+            assertNull(parseBeacon(valid.encodeToByteArray(), host), "expected rejected host: $host")
+        }
+    }
+
+    @Test
+    fun fallsBackToDefaultWhenNameOrModelIsBlankButRejectsUnsafeBlankText() {
+        val emptyName = assertNotNull(parse(valid.replace("\"camx-mini\"", "\"\"")))
+        assertEquals("CAMX", emptyName.name)
+
+        val spacesName = assertNotNull(parse(valid.replace("\"camx-mini\"", "\"   \"")))
+        assertEquals("CAMX", spacesName.name)
+
+        val emptyModel = assertNotNull(parse(valid.replace("\"CAMX Mini\"", "\"\"")))
+        assertEquals("CAMX", emptyModel.model)
+
+        val spacesModel = assertNotNull(parse(valid.replace("\"CAMX Mini\"", "\"  \"")))
+        assertEquals("CAMX", spacesModel.model)
+
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"\\t\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"\\n\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"${" ".repeat(65)}\"")))
+    }
 }

@@ -79,7 +79,7 @@ internal class JogTracker {
             }
             JogOutcome.Rejected -> {
                 activeJog = JogVector.Zero
-                if (!vector.isZero) jogBlocked = true // wait for finger to lift before trying again
+                if (!vector.isZero && !desiredJog.isZero) jogBlocked = true // wait for finger to lift before trying again
             }
         }
     }

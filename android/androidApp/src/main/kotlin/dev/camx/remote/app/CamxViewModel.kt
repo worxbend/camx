@@ -1,19 +1,18 @@
 package dev.camx.remote.app
 
-import android.annotation.SuppressLint
 import android.content.Context
-import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import dev.camx.remote.app.ui.DiscoverUiState
+import dev.camx.remote.app.ui.RemoteRouteState
+import dev.camx.remote.app.ui.toRemoteRouteState
 import dev.camx.remote.beaconDatagrams
 import dev.camx.remote.camxHttpClient
 import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.CamxTransport
-import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.isValidApiToken
 import dev.camx.remote.discovery.Datagram
 import dev.camx.remote.discovery.DeviceRegistry
@@ -22,27 +21,28 @@ import dev.camx.remote.discovery.parseManualAddress
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.parseBeacon
-import dev.camx.remote.session.CamxSession
 import dev.camx.remote.session.SessionState
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import kotlin.time.TimeSource
 
@@ -62,49 +62,66 @@ class CamxViewModel internal constructor(
     private val tokenRepository: TokenRepository,
     private val savedCameras: SavedCameraRepository,
     private val beaconFlowProvider: () -> Flow<Datagram>,
-    private val transportFactory: (FoundDevice, String) -> CamxTransport,
+    transportFactory: (FoundDevice, String) -> CamxTransport,
     private val clock: () -> Long,
-    // Process-scoped ProcessLifecycleOwner lifecycle, never an Activity lifecycle.
-    @SuppressLint("StaticFieldLeak")
-    private val processLifecycle: Lifecycle,
-    private val onClose: () -> Unit = {},
-    private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    processLifecycle: Lifecycle,
+    onClose: () -> Unit = {},
+    cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    sessionDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
     private val registry = DeviceRegistry()
 
     private val _uiState = MutableStateFlow(CamxUiState())
     val uiState: StateFlow<CamxUiState> = _uiState.asStateFlow()
 
+    val discoverUiState: StateFlow<DiscoverUiState> = _uiState
+        .map { state -> DiscoverUiState(devices = state.devices, discoveryError = state.discoveryError) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DiscoverUiState())
+
+    // Declared before activeDevice so initial route state is populated before navigation renders RemoteScreen.
+    val remoteRouteState: StateFlow<RemoteRouteState?> = _uiState
+        .map { state -> state.activeDevice to state.sessionState }
+        .distinctUntilChanged()
+        .map { (device, session) ->
+            if (device != null && session != null) toRemoteRouteState(device, session) else null
+        }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val activeDevice: StateFlow<FoundDevice?> = _uiState
+        .map { it.activeDevice }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val tokenRequest: StateFlow<FoundDevice?> = _uiState
+        .map { it.tokenRequest }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     private val _effects = Channel<CamxUiEffect>(Channel.BUFFERED)
     val effects: Flow<CamxUiEffect> = _effects.receiveAsFlow()
 
-    private var syncedManualKeys: Set<String> = emptySet()
-    private var discoveryJob: Job? = null
-    private var connectJob: Job? = null
-    private var nudgeJob: Job? = null
-    private var activeSession: CamxSession? = null
-    private var sessionObserverJob: Job? = null
-    private var sessionCommandJob: Job? = null
+    private val discoveryJob = SingleFlightJob()
+    private val connectJob = SingleFlightJob()
 
-    // Process-level, so a rotation does not count as leaving the app.
-    private val foregroundObserver = object : DefaultLifecycleObserver {
-        override fun onStart(owner: LifecycleOwner) {
-            val session = activeSession ?: return
-            ensureCommandScope()
-            session.start()
-        }
-
-        override fun onStop(owner: LifecycleOwner) {
-            cancelConnect()
-            cancelNudge()
-            cancelCommandScope()
-            activeSession?.onBackground()
-            stopDiscovery()
-        }
-    }
+    private val sessionController = CameraSessionController(
+        parentScope = viewModelScope,
+        transportFactory = transportFactory,
+        clock = clock,
+        processLifecycle = processLifecycle,
+        callbacks = SessionCallbacks(
+            onStateChanged = { state -> _uiState.update { it.copy(sessionState = state) } },
+            onNotice = ::emitMessage,
+            onBackground = ::onProcessBackground,
+            onClose = onClose,
+        ),
+        sessionDispatcher = sessionDispatcher,
+        cleanupDispatcher = cleanupDispatcher,
+    )
 
     init {
-        processLifecycle.addObserver(foregroundObserver)
         observeRegistryDevices()
         observeSavedCameras()
     }
@@ -112,10 +129,9 @@ class CamxViewModel internal constructor(
     fun now(): Long = clock()
 
     fun startDiscovery() {
-        if (discoveryJob?.isActive == true) return
+        if (discoveryJob.isActive) return
         _uiState.update { it.copy(discoveryError = null) }
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val currentJob = coroutineContext[Job]
+        discoveryJob.launchIfIdle(viewModelScope) {
             val expiryJob = launch {
                 while (isActive) {
                     registry.expire(clock())
@@ -123,42 +139,31 @@ class CamxViewModel internal constructor(
                 }
             }
             try {
-                beaconFlowProvider().collect { datagram ->
-                    parseBeacon(datagram.payload, datagram.sourceHost)?.let { beacon ->
+                beaconFlowProvider()
+                    .buffer(capacity = Channel.BUFFERED, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                    .mapNotNull { datagram -> parseBeacon(datagram.payload, datagram.sourceHost) }
+                    .flowOn(defaultDispatcher)
+                    .collect { beacon ->
                         registry.onBeacon(beacon, clock())
                     }
-                }
             } catch (_: IOException) {
                 _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
             } catch (_: SecurityException) {
                 _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
             } finally {
                 expiryJob.cancel()
-                if (discoveryJob === currentJob) {
-                    discoveryJob = null
-                }
             }
         }
-        discoveryJob = job
-        job.start()
     }
 
     fun stopDiscovery() {
-        discoveryJob?.cancel()
-        discoveryJob = null
+        discoveryJob.cancel()
     }
 
     /** Returns false when the text is not an IPv4 address with optional port. */
     fun addManual(input: String): Boolean {
         val (host, port) = parseManualAddress(input) ?: return false
-        val device = FoundDevice(
-            key = "ip:$host:$port",
-            name = host,
-            host = host,
-            port = port,
-            firmware = "",
-            lastSeenMs = null,
-        )
+        val device = FoundDevice.manual(host, port)
         viewModelScope.launch {
             try {
                 savedCameras.add(host, port)
@@ -192,7 +197,7 @@ class CamxViewModel internal constructor(
     }
 
     fun connect(device: FoundDevice) {
-        launchConnect {
+        connectJob.replace(viewModelScope) {
             val token = try {
                 tokenRepository.get(device.key)
             } catch (_: IOException) {
@@ -216,13 +221,13 @@ class CamxViewModel internal constructor(
     }
 
     fun submitToken(device: FoundDevice, token: String) {
-        cancelConnect()
+        connectJob.cancel()
         if (!isValidApiToken(token)) {
             emitMessage(MSG_INVALID_TOKEN)
             return
         }
         _uiState.update { it.copy(tokenRequest = null) }
-        launchConnect {
+        connectJob.replace(viewModelScope) {
             try {
                 tokenRepository.put(device.key, token)
             } catch (_: IOException) {
@@ -234,104 +239,45 @@ class CamxViewModel internal constructor(
 
     /** Leaving the remote screen: STOP if this phone could be moving the head. */
     fun disconnect() {
-        cancelConnect()
-        cancelNudge()
-        cancelCommandScope()
-        cancelSessionObservers()
-        val session = activeSession
-        activeSession = null
-        session?.onBackground()
+        connectJob.cancel()
+        sessionController.disconnect()
         _uiState.update { it.copy(activeDevice = null, sessionState = null) }
     }
 
     fun send(command: Command) {
-        val session = activeSession ?: return
-        val scope = activeCommandScope() ?: return
-        scope.launch {
-            session.send(command)
-        }
+        sessionController.send(command)
     }
 
     fun stop() {
-        cancelNudge()
-        activeSession?.stop()
+        sessionController.stop()
     }
 
     fun jog(vector: JogVector) {
-        cancelNudge()
-        activeSession?.setJog(vector)
+        sessionController.jog(vector)
     }
 
     /** Short jog for accessibility actions, where dragging is not practical. */
     fun nudge(vector: JogVector) {
-        val session = activeSession ?: return
-        val scope = activeCommandScope() ?: return
-        cancelNudge()
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            val currentJob = coroutineContext[Job]
-            try {
-                session.setJog(vector)
-                delay(NUDGE_MS)
-                session.setJog(JogVector.Zero)
-            } finally {
-                if (nudgeJob === currentJob) {
-                    nudgeJob = null
-                }
-            }
-        }
-        nudgeJob = job
-        job.start()
+        sessionController.nudge(vector)
     }
 
     override fun onCleared() {
-        processLifecycle.removeObserver(foregroundObserver)
-        cancelConnect()
-        cancelNudge()
+        connectJob.cancel()
         stopDiscovery()
-        cancelCommandScope()
-        cancelSessionObservers()
-        val session = activeSession
-        activeSession = null
         _effects.close()
-
-        if (session != null && session.needsEmergencyStop()) {
-            session.close()
-            val cleanupScope = CoroutineScope(SupervisorJob() + cleanupDispatcher)
-            cleanupScope.launch {
-                try {
-                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                        session.stopAndAwait()
-                    }
-                } finally {
-                    try {
-                        onClose()
-                    } finally {
-                        cleanupScope.cancel()
-                    }
-                }
-            }
-        } else {
-            session?.close()
-            onClose()
-        }
+        sessionController.clear()
     }
 
     private fun open(device: FoundDevice, token: String) {
-        cancelNudge()
-        cancelCommandScope()
-        cancelSessionObservers()
-        activeSession?.onBackground()
-
-        val session = CamxSession(transportFactory(device, token), viewModelScope, clock)
-        activeSession = session
-        observeSession(session)
-        _uiState.update { it.copy(activeDevice = device, sessionState = session.state.value) }
         stopDiscovery()
-
-        if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            ensureCommandScope()
-            session.start()
+        sessionController.open(device, token) { initialState ->
+            _uiState.update { it.copy(activeDevice = device, sessionState = initialState) }
         }
+    }
+
+    private fun onProcessBackground() {
+        connectJob.cancel()
+        stopDiscovery()
     }
 
     private fun observeRegistryDevices() {
@@ -352,90 +298,8 @@ class CamxViewModel internal constructor(
                         throw e
                     }
                 }
-                .collect(::reconcileManualDevices)
+                .collect(registry::replaceManual)
         }
-    }
-
-    private fun reconcileManualDevices(addresses: List<Pair<String, Int>>) {
-        val desiredKeys = LinkedHashSet<String>(addresses.size)
-        for ((host, port) in addresses) {
-            desiredKeys.add(registry.addManual(host, port).key)
-        }
-        for (staleKey in syncedManualKeys - desiredKeys) {
-            registry.removeManual(staleKey)
-        }
-        syncedManualKeys = desiredKeys
-    }
-
-    private fun observeSession(session: CamxSession) {
-        val observerJob = SupervisorJob(viewModelScope.coroutineContext[Job])
-        sessionObserverJob = observerJob
-        val observerScope = CoroutineScope(viewModelScope.coroutineContext + observerJob)
-        observerScope.launch {
-            session.state.collect { state ->
-                if (activeSession === session) {
-                    _uiState.update { it.copy(sessionState = state) }
-                }
-            }
-        }
-        observerScope.launch {
-            session.notices.collect { notice ->
-                if (activeSession === session) {
-                    emitMessage(notice.text)
-                }
-            }
-        }
-    }
-
-    private fun launchConnect(block: suspend () -> Unit) {
-        cancelConnect()
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val currentJob = coroutineContext[Job]
-            try {
-                block()
-            } finally {
-                if (connectJob === currentJob) {
-                    connectJob = null
-                }
-            }
-        }
-        connectJob = job
-        job.start()
-    }
-
-    private fun cancelConnect() {
-        connectJob?.cancel()
-        connectJob = null
-    }
-
-    private fun cancelNudge() {
-        nudgeJob?.cancel()
-        nudgeJob = null
-    }
-
-    private fun ensureCommandScope(): CoroutineScope {
-        val existing = sessionCommandJob
-        val commandJob = if (existing != null && existing.isActive) {
-            existing
-        } else {
-            SupervisorJob(viewModelScope.coroutineContext[Job]).also { sessionCommandJob = it }
-        }
-        return CoroutineScope(viewModelScope.coroutineContext + commandJob)
-    }
-
-    private fun activeCommandScope(): CoroutineScope? {
-        val commandJob = sessionCommandJob?.takeIf(Job::isActive) ?: return null
-        return CoroutineScope(viewModelScope.coroutineContext + commandJob)
-    }
-
-    private fun cancelCommandScope() {
-        sessionCommandJob?.cancel()
-        sessionCommandJob = null
-    }
-
-    private fun cancelSessionObservers() {
-        sessionObserverJob?.cancel()
-        sessionObserverJob = null
     }
 
     private fun emitMessage(text: String) {
@@ -443,7 +307,6 @@ class CamxViewModel internal constructor(
     }
 
     companion object {
-        private const val NUDGE_MS = 700L
         private const val EXPIRY_TICK_MS = 1_000L
 
         private const val MSG_DISCOVERY_UNAVAILABLE =

@@ -1,5 +1,6 @@
 package dev.camx.remote.app.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,17 +31,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import dev.camx.remote.client.API_TOKEN_MAX_BYTES
 import dev.camx.remote.client.isValidApiToken
+import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
 import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.PRESET_NAME_MAX
 import dev.camx.remote.protocol.Pose
 import dev.camx.remote.protocol.Preset
 import dev.camx.remote.protocol.isValidPresetName
-
-private const val UNICODE_MINUS = '\u2212'
 
 @Composable
 fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -> Unit) {
@@ -90,6 +94,8 @@ fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         shape = MaterialTheme.shapes.extraLarge,
+        // Block screenshots and recents thumbnails while the plaintext API token is entered.
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
     )
 }
 
@@ -205,8 +211,9 @@ fun PresetDialog(
     onSave: (String) -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit,
+    canClear: Boolean = supportsV11,
 ) {
-    var name by rememberSaveable(slot) { mutableStateOf(preset.name) }
+    var name by rememberSaveable(slot) { mutableStateOf(preset.name.take(PRESET_NAME_MAX)) }
     val nameOk = isValidPresetName(name)
     val saveEnabled = supportsV11 && canSave && nameOk
     val helperText = "Up to $PRESET_NAME_MAX characters, no quotes or backslashes"
@@ -253,7 +260,7 @@ fun PresetDialog(
         },
         dismissButton = {
             Row {
-                if (preset.valid && supportsV11) {
+                if (preset.valid && canClear) {
                     TextButton(onClick = onClear) { Text("Clear") }
                 }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -288,5 +295,63 @@ internal fun toggleAngleSign(raw: String): String {
         trimmed.startsWith('-') || trimmed.startsWith(UNICODE_MINUS) -> trimmed.substring(1)
         trimmed.startsWith('+') -> "-${trimmed.substring(1)}"
         else -> "-$trimmed"
+    }
+}
+
+@Preview(name = "TokenDialog Light", showBackground = true)
+@Preview(name = "TokenDialog Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun TokenDialogPreview() {
+    CamxTheme {
+        Surface {
+            TokenDialog(
+                device = FoundDevice(
+                    key = "a1b2c30de5f6",
+                    name = "camx-studio",
+                    host = "192.168.1.40",
+                    port = DEFAULT_HTTP_PORT,
+                    firmware = "camx-mini-1.3.0",
+                    lastSeenMs = 1_000L,
+                ),
+                onDismiss = {},
+                onSubmit = {},
+            )
+        }
+    }
+}
+
+@Preview(name = "ReferenceDialog Light", showBackground = true)
+@Preview(name = "ReferenceDialog Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun ReferenceDialogPreview() {
+    CamxTheme {
+        Surface {
+            ReferenceDialog(
+                panAxis = Axis(degrees = 12.5, minimum = -170.0, maximum = 170.0, speed = 60.0),
+                tiltAxis = Axis(degrees = -4.0, minimum = -30.0, maximum = 50.0, speed = 40.0),
+                lastPose = Pose(valid = true, pan = 12.5, tilt = -4.0),
+                onDismiss = {},
+                onConfirm = { _, _ -> },
+            )
+        }
+    }
+}
+
+@Preview(name = "PresetDialog Light", showBackground = true)
+@Preview(name = "PresetDialog Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun PresetDialogPreview() {
+    CamxTheme {
+        Surface {
+            PresetDialog(
+                slot = 1,
+                preset = Preset(valid = true, pan = -45.0, tilt = 10.0, name = "Desk"),
+                canSave = true,
+                supportsV11 = true,
+                onSave = {},
+                onClear = {},
+                onDismiss = {},
+            )
+        }
     }
 }

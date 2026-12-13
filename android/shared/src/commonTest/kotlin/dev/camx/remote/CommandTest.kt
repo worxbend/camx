@@ -261,6 +261,29 @@ class CommandTest {
         assertFailsWith<IllegalArgumentException> { MotionScales(jerk = Double.NaN) }
         assertFailsWith<IllegalArgumentException> { Pose(valid = true, pan = Double.NaN, tilt = 0.0) }
         assertFailsWith<IllegalArgumentException> { Preset(valid = true, pan = 0.0, tilt = Double.NEGATIVE_INFINITY) }
+
+        assertEquals(64, timingFaultState.copy(firmware = "f".repeat(64)).firmware.length)
+        assertEquals("", timingFaultState.copy(firmware = "").firmware)
+        assertEquals(64, timingFaultState.copy(result = "r".repeat(64)).result.length)
+        assertEquals(64, timingFaultState.copy(fault = "e".repeat(64)).fault.length)
+        assertEquals(64, Preset(name = "p".repeat(64)).name.length)
+        assertEquals("", Preset(name = "").name)
+
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(firmware = "f".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(firmware = "fw\n1.0") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(firmware = "fw\u202e1.0") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(result = "") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(result = "r".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(result = "ok\u0000") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(result = "ok\u007f") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(fault = "") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(fault = "e".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(fault = "bad\tfault") }
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(fault = "bad\u202efault") }
+        assertFailsWith<IllegalArgumentException> { Preset(name = "p".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { Preset(name = "desk\n1") }
+        assertFailsWith<IllegalArgumentException> { Preset(name = "desk\u202e1") }
+        assertFailsWith<IllegalArgumentException> { Preset(name = "caf\u00e9") }
     }
 
     @Test
@@ -276,6 +299,15 @@ class CommandTest {
         assertNull(parseDeviceState(validJson.replace(",{\"degrees\":0,\"minimum\":-30,\"maximum\":50}", "")))
         assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"eta\":-1.0")))
         assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"motion\":{\"speed\":0}")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"firmware\":\"${"f".repeat(65)}\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"firmware\":\"fw\\u202e1\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"result\":\"\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"result\":\"ok\\n\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"fault\":\"\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"fault\":\"bad\\u0007\"")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"presets\":[{\"valid\":true,\"pan\":0,\"tilt\":0,\"name\":\"${"p".repeat(65)}\"}]")))
+        assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"presets\":[{\"valid\":true,\"pan\":0,\"tilt\":0,\"name\":\"bad\\u202ename\"}]")))
+        assertNotNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"result\":\"future_status_code\",\"presets\":[{\"valid\":true,\"pan\":0,\"tilt\":0,\"name\":\"${"p".repeat(64)}\"}]")))
         assertNull(parseDeviceState("{not json"))
     }
 

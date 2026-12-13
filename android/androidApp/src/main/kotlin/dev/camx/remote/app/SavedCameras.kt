@@ -10,9 +10,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.camx.remote.discovery.parseManualAddress
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
-import java.io.IOException
 
 private val Context.cameras by preferencesDataStore(
     name = "camx_cameras",
@@ -26,31 +24,36 @@ internal interface SavedCameraRepository {
 }
 
 /** Cameras added by IP, as "host:port", so they are listed again at the next launch. */
-class SavedCameras internal constructor(
+internal class SavedCameras internal constructor(
     private val store: DataStore<Preferences>,
 ) : SavedCameraRepository {
     constructor(context: Context) : this((context.applicationContext ?: context).cameras)
 
-    override val addresses: Flow<List<Pair<String, Int>>> = store.data
-        .catch { e ->
-            if (e is IOException) emit(emptyPreferences()) else throw e
-        }
-        .map { prefs ->
-            prefs[MANUAL]
-                .orEmpty()
-                .mapNotNull(::parseManualAddress)
-                .sortedWith(compareBy<Pair<String, Int>>({ it.first }, { it.second }))
-        }
+    override val addresses: Flow<List<Pair<String, Int>>> = store.data.map { prefs ->
+        prefs[MANUAL]
+            .orEmpty()
+            .mapNotNull(::parseManualAddress)
+            .distinct()
+            .sortedWith(compareBy<Pair<String, Int>>({ it.first }, { it.second }))
+    }
 
     override suspend fun add(host: String, port: Int) {
+        require(parseManualAddress("$host:$port") == (host to port)) {
+            "Invalid camera address"
+        }
         store.edit { prefs ->
             prefs[MANUAL] = prefs[MANUAL].orEmpty() + "$host:$port"
         }
     }
 
     override suspend fun remove(host: String, port: Int) {
+        val target = host to port
+        val exact = "$host:$port"
         store.edit { prefs ->
-            prefs[MANUAL] = prefs[MANUAL].orEmpty() - "$host:$port"
+            val existing = prefs[MANUAL] ?: return@edit
+            prefs[MANUAL] = existing.filterNotTo(LinkedHashSet()) { entry ->
+                entry == exact || parseManualAddress(entry) == target
+            }
         }
     }
 

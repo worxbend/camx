@@ -2,6 +2,8 @@ package dev.camx.remote.discovery
 
 import dev.camx.remote.protocol.Beacon
 import dev.camx.remote.protocol.VALID_PORT_RANGE
+import dev.camx.remote.protocol.isValidIpv4
+import dev.camx.remote.protocol.parsePort
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,12 +23,23 @@ data class FoundDevice(
     val firmware: String,
     val lastSeenMs: Long?,
 ) {
+    init {
+        require(key.isNotBlank()) { "device key must not be blank" }
+        require(host.isNotBlank()) { "device host must not be blank" }
+        require(port in VALID_PORT_RANGE) { "device port out of range" }
+    }
+
     val isManual: Boolean get() = lastSeenMs == null
     val baseUrl: String
         get() {
             val formattedHost = if (':' in host && !host.startsWith('[')) "[$host]" else host
             return if (port == DEFAULT_HTTP_PORT) "http://$formattedHost" else "http://$formattedHost:$port"
         }
+
+    companion object {
+        fun manual(host: String, port: Int): FoundDevice =
+            FoundDevice("ip:$host:$port", host, host, port, "", lastSeenMs = null)
+    }
 }
 
 /**
@@ -34,6 +47,9 @@ data class FoundDevice(
  * Beacon-discovered devices expire after [expiryMs] of silence; manual entries stay.
  */
 class DeviceRegistry(private val expiryMs: Long = BEACON_EXPIRY_MS) {
+    init {
+        require(expiryMs > 0L) { "expiryMs must be positive" }
+    }
     private val snapshots = MutableStateFlow(RegistrySnapshot())
     val devices: StateFlow<List<FoundDevice>> = SnapshotDevicesFlow(snapshots)
 
@@ -53,13 +69,22 @@ class DeviceRegistry(private val expiryMs: Long = BEACON_EXPIRY_MS) {
     }
 
     fun addManual(host: String, port: Int): FoundDevice {
-        val device = FoundDevice("ip:$host:$port", host, host, port, "", lastSeenMs = null)
+        val device = FoundDevice.manual(host, port)
         snapshots.update { current ->
             val nextManual = LinkedHashMap(current.manual)
             nextManual[device.key] = device
             current.withManual(nextManual)
         }
         return device
+    }
+
+    fun replaceManual(addresses: Iterable<Pair<String, Int>>) {
+        val nextManual = LinkedHashMap<String, FoundDevice>()
+        for ((host, port) in addresses) {
+            val device = FoundDevice.manual(host, port)
+            nextManual[device.key] = device
+        }
+        snapshots.update { current -> current.withManual(nextManual) }
     }
 
     fun removeManual(key: String) {
@@ -101,7 +126,8 @@ class DeviceRegistry(private val expiryMs: Long = BEACON_EXPIRY_MS) {
             fun publish(
                 seen: Map<String, FoundDevice>,
                 manual: Map<String, FoundDevice>,
-            ): List<FoundDevice> = seen.values.sortedBy { it.name } + manual.values
+            ): List<FoundDevice> =
+                seen.values.sortedWith(compareBy<FoundDevice>({ it.name }, { it.key })) + manual.values
         }
     }
 
@@ -139,24 +165,3 @@ fun parseManualAddress(input: String): Pair<String, Int>? {
     val port = if (parts.size == 2) parsePort(parts[1]) ?: return null else DEFAULT_HTTP_PORT
     return host to port
 }
-
-private fun isValidIpv4(host: String): Boolean {
-    val octets = host.split('.')
-    if (octets.size != 4) return false
-    return octets.all(::isValidOctet)
-}
-
-private fun isValidOctet(octet: String): Boolean {
-    if (octet.isEmpty() || octet.length > 3) return false
-    if (octet.length > 1 && octet[0] == '0') return false
-    if (!octet.isAsciiDigits()) return false
-    return octet.toInt() <= 255
-}
-
-private fun parsePort(raw: String): Int? {
-    if (raw.isEmpty() || raw.length > 5 || raw[0] == '0') return null
-    if (!raw.isAsciiDigits()) return null
-    return raw.toInt().takeIf { it in VALID_PORT_RANGE }
-}
-
-private fun String.isAsciiDigits(): Boolean = all { it in '0'..'9' }

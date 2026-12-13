@@ -12,6 +12,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -53,21 +54,34 @@ internal fun computeDialFractions(degrees: Double?, min: Double, max: Double): D
 
 /** Small arc gauge: [min]..[max] across 270°, arc from zero to the present angle. */
 @Composable
-fun AngleDial(label: String, degrees: Double?, min: Double, max: Double, modifier: Modifier = Modifier) {
+fun AngleDial(
+    label: String,
+    degrees: Double?,
+    min: Double,
+    max: Double,
+    modifier: Modifier = Modifier,
+    readout: String? = null,
+) {
     val scheme = MaterialTheme.colorScheme
     val fractions = computeDialFractions(degrees, min, max)
     val animatedFraction = animateFloatAsState(targetValue = fractions.current, label = "dial")
     val zero = fractions.zero
     val finiteDegrees = degrees?.takeIf(Double::isFinite)
-    val readout = finiteDegrees?.let { formatDegrees(it) } ?: UNKNOWN_READOUT
-    val spokenReadout = finiteDegrees?.let { formatDegrees(it) } ?: "unknown"
+    val displayReadout = readout ?: finiteDegrees?.let { formatDegrees(it) } ?: UNKNOWN_READOUT
+    val spokenReadout = if (finiteDegrees == null) "unknown" else displayReadout
+    val (limitsText, spokenLimits) = remember(min, max) {
+        val minText = formatDegrees(min, 0)
+        val maxText = formatDegrees(max, 0)
+        "$minText … $maxText" to "limits $minText to $maxText"
+    }
+    val uppercaseLabel = remember(label) { label.uppercase(Locale.US) }
     val trackColor = scheme.outlineVariant
     val indicatorColor = scheme.primary
     val tickColor = scheme.outline
 
     Column(
         modifier.clearAndSetSemantics {
-            contentDescription = "$label $spokenReadout, limits ${formatDegrees(min, 0)} to ${formatDegrees(max, 0)}"
+            contentDescription = "$label $spokenReadout, $spokenLimits"
         },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -118,10 +132,10 @@ fun AngleDial(label: String, degrees: Double?, min: Double, max: Double, modifie
                     }
                 },
         )
-        Text(label.uppercase(Locale.US), style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
-        Text(readout, style = NumericHeadlineStyle)
+        Text(uppercaseLabel, style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant)
+        Text(displayReadout, style = NumericHeadlineStyle)
         Text(
-            "${formatDegrees(min, 0)} … ${formatDegrees(max, 0)}",
+            limitsText,
             style = NumericLabelSmallStyle,
             color = scheme.onSurfaceVariant,
         )

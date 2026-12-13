@@ -1,6 +1,5 @@
 package dev.camx.remote.app.ui
 
-import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,15 +8,21 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -34,12 +39,15 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,22 +68,16 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
-import dev.camx.remote.discovery.FoundDevice
-import dev.camx.remote.protocol.Axis
+import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.protocol.Command
-import dev.camx.remote.protocol.DeviceState
 import dev.camx.remote.protocol.JogVector
-import dev.camx.remote.protocol.MotionScales
 import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.Preset
 import dev.camx.remote.protocol.SPEED_SCALE_MAX
 import dev.camx.remote.protocol.SPEED_SCALE_MIN
 import dev.camx.remote.protocol.SPEED_SCALE_STEP
-import dev.camx.remote.session.Link
-import dev.camx.remote.session.SessionState
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val WIDE_LAYOUT_MIN_WIDTH = 600.dp
@@ -91,6 +93,22 @@ private val SPEED_SLIDER_STEPS =
 
 private const val DIALOG_TAG_REFERENCE = "reference"
 private const val DIALOG_TAG_PRESET = "preset"
+
+@Immutable
+internal sealed interface RemoteAction {
+    data object Disconnect : RemoteAction
+    data object RequestToken : RemoteAction
+    data object Arm : RemoteAction
+    data object Disarm : RemoteAction
+    data object OpenReference : RemoteAction
+    data object Center : RemoteAction
+    data class SetSpeed(val speed: Double) : RemoteAction
+    data class RecallPreset(val slot: Int) : RemoteAction
+    data class EditPreset(val slot: Int) : RemoteAction
+    data object Stop : RemoteAction
+    data class Jog(val vector: JogVector) : RemoteAction
+    data class Nudge(val vector: JogVector) : RemoteAction
+}
 
 internal sealed interface RemoteDialog {
     data object Reference : RemoteDialog
@@ -116,12 +134,11 @@ internal val RemoteDialogSaver = listSaver<RemoteDialog?, Any>(
     },
 )
 
-/** Stateful route connecting session snapshots and modal dialogs to the stateless [RemoteContent]. */
+/** Stateful route connecting [RemoteRouteState] and modal dialogs to the stateless [RemoteContent]. */
 @Composable
 fun RemoteScreen(
-    activeDevice: FoundDevice,
-    sessionState: SessionState,
-    snackbarHostState: SnackbarHostState,
+    routeState: RemoteRouteState,
+    snackbarHostState: SnackbarHostState?,
     onDisconnect: () -> Unit,
     onRequestToken: () -> Unit,
     onSend: (Command) -> Unit,
@@ -129,37 +146,39 @@ fun RemoteScreen(
     onJog: (JogVector) -> Unit,
     onNudge: (JogVector) -> Unit,
 ) {
-    val uiModel = remember(activeDevice, sessionState) {
-        toRemoteUiModel(activeDevice, sessionState)
-    }
-    var activeDialog by rememberSaveable(activeDevice.key, stateSaver = RemoteDialogSaver) {
+    val uiModel = routeState.uiModel
+    var activeDialog by rememberSaveable(routeState.device.key, stateSaver = RemoteDialogSaver) {
         mutableStateOf<RemoteDialog?>(null)
     }
 
     RemoteContent(
         uiModel = uiModel,
         snackbarHostState = snackbarHostState,
-        onDisconnect = onDisconnect,
-        onRequestToken = onRequestToken,
-        onToggleArm = { armed -> onSend(if (armed) Command.Disarm else Command.Arm) },
-        onOpenReference = { activeDialog = RemoteDialog.Reference },
-        onCenter = { onSend(Command.Center) },
-        onSpeedChange = { speed -> onSend(Command.Motion(speed)) },
-        onRecallPreset = { slot -> onSend(Command.PresetMove(slot)) },
-        onEditPreset = { slot -> activeDialog = RemoteDialog.Preset(slot) },
-        onStop = onStop,
-        onJog = onJog,
-        onNudge = onNudge,
+        onAction = { action ->
+            when (action) {
+                RemoteAction.Disconnect -> onDisconnect()
+                RemoteAction.RequestToken -> onRequestToken()
+                RemoteAction.Arm -> onSend(Command.Arm)
+                RemoteAction.Disarm -> onSend(Command.Disarm)
+                RemoteAction.OpenReference -> activeDialog = RemoteDialog.Reference
+                RemoteAction.Center -> onSend(Command.Center)
+                is RemoteAction.SetSpeed -> onSend(Command.Motion(action.speed))
+                is RemoteAction.RecallPreset -> onSend(Command.PresetMove(action.slot))
+                is RemoteAction.EditPreset -> activeDialog = RemoteDialog.Preset(action.slot)
+                RemoteAction.Stop -> onStop()
+                is RemoteAction.Jog -> onJog(action.vector)
+                is RemoteAction.Nudge -> onNudge(action.vector)
+            }
+        },
     )
 
-    val device = sessionState.device
     when (val dialog = activeDialog) {
         null -> Unit
-        RemoteDialog.Reference -> if (device != null) {
+        RemoteDialog.Reference -> routeState.referenceDialog?.let { reference ->
             ReferenceDialog(
-                panAxis = device.pan,
-                tiltAxis = device.tilt,
-                lastPose = device.lastPose,
+                panAxis = reference.panAxis,
+                tiltAxis = reference.tiltAxis,
+                lastPose = reference.lastPose,
                 onDismiss = { activeDialog = null },
                 onConfirm = { pan, tilt ->
                     activeDialog = null
@@ -167,13 +186,14 @@ fun RemoteScreen(
                 },
             )
         }
-        is RemoteDialog.Preset -> if (device != null) {
-            val preset = device.presets.getOrNull(dialog.slot) ?: Preset()
+        is RemoteDialog.Preset -> {
+            val preset = uiModel.presets.items.getOrNull(dialog.slot) ?: Preset()
             PresetDialog(
                 slot = dialog.slot,
                 preset = preset,
                 canSave = uiModel.canSavePreset,
                 supportsV11 = uiModel.supportsV11,
+                canClear = uiModel.presets.canEditPreset,
                 onSave = { name ->
                     activeDialog = null
                     onSend(Command.PresetSave(dialog.slot, name))
@@ -190,20 +210,10 @@ fun RemoteScreen(
 
 /** Stateless remote presentation consuming narrow immutable state slices for Strong Skipping. */
 @Composable
-fun RemoteContent(
+internal fun RemoteContent(
     uiModel: RemoteUiModel,
-    snackbarHostState: SnackbarHostState,
-    onDisconnect: () -> Unit,
-    onRequestToken: () -> Unit,
-    onToggleArm: (armed: Boolean) -> Unit,
-    onOpenReference: () -> Unit,
-    onCenter: () -> Unit,
-    onSpeedChange: (Double) -> Unit,
-    onRecallPreset: (Int) -> Unit,
-    onEditPreset: (Int) -> Unit,
-    onStop: () -> Unit,
-    onJog: (JogVector) -> Unit,
-    onNudge: (JogVector) -> Unit,
+    snackbarHostState: SnackbarHostState?,
+    onAction: (RemoteAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // Read container dimensions directly instead of BoxWithConstraints to avoid extra subcomposition.
@@ -215,11 +225,21 @@ fun RemoteContent(
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = { RemoteTopBar(state = uiModel.topBar, onDisconnect = onDisconnect) },
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout),
+        snackbarHost = {
+            snackbarHostState?.let { hostState ->
+                SnackbarHost(hostState)
+            }
+        },
+        topBar = {
+            RemoteTopBar(
+                state = uiModel.topBar,
+                onDisconnect = { onAction(RemoteAction.Disconnect) },
+            )
+        },
         bottomBar = {
             if (!isWideLayout) {
-                StopBar(onStop = onStop)
+                StopBar(onStop = { onAction(RemoteAction.Stop) })
             }
         },
     ) { padding ->
@@ -227,16 +247,7 @@ fun RemoteContent(
             WideRemoteBody(
                 uiModel = uiModel,
                 showReadoutInLeftPane = showReadoutInLeftPane,
-                onRequestToken = onRequestToken,
-                onToggleArm = onToggleArm,
-                onOpenReference = onOpenReference,
-                onCenter = onCenter,
-                onSpeedChange = onSpeedChange,
-                onRecallPreset = onRecallPreset,
-                onEditPreset = onEditPreset,
-                onStop = onStop,
-                onJog = onJog,
-                onNudge = onNudge,
+                onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
@@ -244,15 +255,7 @@ fun RemoteContent(
         } else {
             CompactRemoteBody(
                 uiModel = uiModel,
-                onRequestToken = onRequestToken,
-                onToggleArm = onToggleArm,
-                onOpenReference = onOpenReference,
-                onCenter = onCenter,
-                onSpeedChange = onSpeedChange,
-                onRecallPreset = onRecallPreset,
-                onEditPreset = onEditPreset,
-                onJog = onJog,
-                onNudge = onNudge,
+                onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
@@ -264,15 +267,7 @@ fun RemoteContent(
 @Composable
 private fun CompactRemoteBody(
     uiModel: RemoteUiModel,
-    onRequestToken: () -> Unit,
-    onToggleArm: (Boolean) -> Unit,
-    onOpenReference: () -> Unit,
-    onCenter: () -> Unit,
-    onSpeedChange: (Double) -> Unit,
-    onRecallPreset: (Int) -> Unit,
-    onEditPreset: (Int) -> Unit,
-    onJog: (JogVector) -> Unit,
-    onNudge: (JogVector) -> Unit,
+    onAction: (RemoteAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -283,30 +278,27 @@ private fun CompactRemoteBody(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (uiModel.showUnauthorizedBanner) {
-            UnauthorizedCard(onRequestToken = onRequestToken)
+            UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
         }
         StatusRow(state = uiModel.statusRow)
         ReadoutCard(state = uiModel.readout)
         JogPad(
             enabled = uiModel.jogPad.canJog,
             disabledHint = uiModel.jogPad.jogHint,
-            onJog = onJog,
-            onNudge = onNudge,
+            onJog = { onAction(RemoteAction.Jog(it)) },
+            onNudge = { onAction(RemoteAction.Nudge(it)) },
             modifier = Modifier
                 .widthIn(max = MAX_JOG_PAD_SIZE)
                 .fillMaxWidth(),
         )
         ControlsCard(
             state = uiModel.controls,
-            onToggleArm = onToggleArm,
-            onOpenReference = onOpenReference,
-            onCenter = onCenter,
-            onSpeedChange = onSpeedChange,
+            onAction = onAction,
         )
         PresetsCard(
             state = uiModel.presets,
-            onRecall = onRecallPreset,
-            onEdit = onEditPreset,
+            onRecall = { onAction(RemoteAction.RecallPreset(it)) },
+            onEdit = { onAction(RemoteAction.EditPreset(it)) },
         )
     }
 }
@@ -315,16 +307,7 @@ private fun CompactRemoteBody(
 private fun WideRemoteBody(
     uiModel: RemoteUiModel,
     showReadoutInLeftPane: Boolean,
-    onRequestToken: () -> Unit,
-    onToggleArm: (Boolean) -> Unit,
-    onOpenReference: () -> Unit,
-    onCenter: () -> Unit,
-    onSpeedChange: (Double) -> Unit,
-    onRecallPreset: (Int) -> Unit,
-    onEditPreset: (Int) -> Unit,
-    onStop: () -> Unit,
-    onJog: (JogVector) -> Unit,
-    onNudge: (JogVector) -> Unit,
+    onAction: (RemoteAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -350,12 +333,15 @@ private fun WideRemoteBody(
                 JogPad(
                     enabled = uiModel.jogPad.canJog,
                     disabledHint = uiModel.jogPad.jogHint,
-                    onJog = onJog,
-                    onNudge = onNudge,
+                    onJog = { onAction(RemoteAction.Jog(it)) },
+                    onNudge = { onAction(RemoteAction.Nudge(it)) },
                     modifier = Modifier.sizeIn(maxWidth = MAX_JOG_PAD_SIZE, maxHeight = MAX_JOG_PAD_SIZE),
                 )
             }
-            StopButton(onStop = onStop, modifier = Modifier.padding(bottom = 4.dp))
+            StopButton(
+                onStop = { onAction(RemoteAction.Stop) },
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
         }
         Column(
             modifier = Modifier
@@ -366,7 +352,7 @@ private fun WideRemoteBody(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (uiModel.showUnauthorizedBanner) {
-                UnauthorizedCard(onRequestToken = onRequestToken)
+                UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
             }
             StatusRow(state = uiModel.statusRow)
             if (!showReadoutInLeftPane) {
@@ -374,15 +360,12 @@ private fun WideRemoteBody(
             }
             ControlsCard(
                 state = uiModel.controls,
-                onToggleArm = onToggleArm,
-                onOpenReference = onOpenReference,
-                onCenter = onCenter,
-                onSpeedChange = onSpeedChange,
+                onAction = onAction,
             )
             PresetsCard(
                 state = uiModel.presets,
-                onRecall = onRecallPreset,
-                onEdit = onEditPreset,
+                onRecall = { onAction(RemoteAction.RecallPreset(it)) },
+                onEdit = { onAction(RemoteAction.EditPreset(it)) },
             )
         }
     }
@@ -403,6 +386,7 @@ private fun RemoteTopBar(
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() },
                     )
                     Text(
                         text = state.subtitle,
@@ -419,6 +403,9 @@ private fun RemoteTopBar(
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to cameras")
                 }
             },
+            windowInsets = TopAppBarDefaults.windowInsets.union(
+                WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+            ),
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
         )
         // Reserve constant height so toggling the indicator never shifts the JogPad underneath.
@@ -474,8 +461,20 @@ private fun ReadoutCard(
 ) {
     SectionCard(modifier) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            AngleDial("Pan", state.panDegrees, state.panMin, state.panMax)
-            AngleDial("Tilt", state.tiltDegrees, state.tiltMin, state.tiltMax)
+            AngleDial(
+                label = "Pan",
+                degrees = state.panDegrees,
+                min = state.panMin,
+                max = state.panMax,
+                readout = state.panReadout,
+            )
+            AngleDial(
+                label = "Tilt",
+                degrees = state.tiltDegrees,
+                min = state.tiltMin,
+                max = state.tiltMax,
+                readout = state.tiltReadout,
+            )
         }
         Text(
             text = state.footnote,
@@ -489,17 +488,14 @@ private fun ReadoutCard(
 @Composable
 private fun ControlsCard(
     state: ControlsState,
-    onToggleArm: (Boolean) -> Unit,
-    onOpenReference: () -> Unit,
-    onCenter: () -> Unit,
-    onSpeedChange: (Double) -> Unit,
+    onAction: (RemoteAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     SectionCard(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             if (state.armed) {
                 FilledTonalButton(
-                    onClick = { onToggleArm(true) },
+                    onClick = { onAction(RemoteAction.Disarm) },
                     enabled = state.canDisarm,
                     contentPadding = TightPadding,
                     modifier = Modifier
@@ -511,13 +507,14 @@ private fun ControlsCard(
             } else {
                 GradientButton(
                     text = "Arm",
-                    onClick = { onToggleArm(false) },
+                    onClick = { onAction(RemoteAction.Arm) },
                     enabled = state.canArm,
+                    contentPadding = TightPadding,
                     modifier = Modifier.weight(1f),
                 )
             }
             OutlinedButton(
-                onClick = onOpenReference,
+                onClick = { onAction(RemoteAction.OpenReference) },
                 enabled = state.canReference,
                 contentPadding = TightPadding,
                 modifier = Modifier
@@ -527,7 +524,7 @@ private fun ControlsCard(
                 Text("Reference", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
-                onClick = onCenter,
+                onClick = { onAction(RemoteAction.Center) },
                 enabled = state.canCenter,
                 contentPadding = TightPadding,
                 modifier = Modifier
@@ -538,23 +535,40 @@ private fun ControlsCard(
             }
         }
         if (state.supportsV11) {
-            SpeedSlider(state = state, onSpeedChange = onSpeedChange)
+            SpeedSlider(
+                state = state.speed,
+                onSpeedChange = { onAction(RemoteAction.SetSpeed(it)) },
+            )
         }
     }
 }
 
 @Composable
 private fun SpeedSlider(
-    state: ControlsState,
+    state: SpeedControlState,
     onSpeedChange: (Double) -> Unit,
 ) {
     val enabled = state.canAdjustSpeed
-    // Keying on enabled resets any in-flight drag when the link drops or disables without an effect.
+    // Keying resets any in-flight drag or optimistic target when the link drops or device state updates.
     var dragValue by remember(enabled) { mutableStateOf<Float?>(null) }
-    val activeValue = dragValue ?: state.speedScale.toFloat().coerceIn(SPEED_RANGE)
-    val percent = (activeValue * 100f).roundToInt()
-    val speedSummary = if (dragValue != null) {
-        formatFullPadSpeedSummary(state.panMaxSpeed, state.tiltMaxSpeed, activeValue.toDouble())
+    var pendingValue by remember(enabled, state.speedScale) { mutableStateOf<Double?>(null) }
+
+    LaunchedEffect(pendingValue) {
+        if (pendingValue != null) {
+            delay(REQUEST_TIMEOUT_MS)
+            pendingValue = null
+        }
+    }
+
+    val activeValue = dragValue
+        ?: pendingValue?.toFloat()
+        ?: state.speedScale.toFloat().coerceIn(SPEED_RANGE)
+    val isOverridden = dragValue != null || pendingValue != null
+    val activeScale = activeValue.toDouble()
+    val percent = (activeScale.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX) * 100.0).roundToInt()
+    val percentLabel = if (isOverridden) formatSpeedPercent(activeScale) else state.speedPercentLabel
+    val speedSummary = if (isOverridden) {
+        formatFullPadSpeedSummary(state.panMaxSpeed, state.tiltMaxSpeed, activeScale)
     } else {
         state.fullPadSpeedSummary
     }
@@ -563,7 +577,7 @@ private fun SpeedSlider(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Speed", style = MaterialTheme.typography.titleSmall)
             Text(
-                text = if (dragValue != null) "$percent %" else state.speedPercentLabel,
+                text = percentLabel,
                 style = NumericTitleSmallStyle,
                 color = MaterialTheme.colorScheme.primary,
             )
@@ -582,7 +596,14 @@ private fun SpeedSlider(
                 val committed = dragValue
                 dragValue = null
                 if (enabled && committed != null) {
-                    onSpeedChange(snapSpeedScale(committed))
+                    val snapped = snapSpeedScale(committed)
+                    val currentSnapped = snapSpeedScale(state.speedScale.toFloat())
+                    if (snapped != currentSnapped) {
+                        pendingValue = snapped
+                        onSpeedChange(snapped)
+                    } else {
+                        pendingValue = null
+                    }
                 }
             },
             valueRange = SPEED_RANGE,
@@ -612,7 +633,6 @@ private fun PresetsCard(
         )
         PresetGrid(
             state = state,
-            supportsEdit = state.supportsV11,
             onRecall = onRecall,
             onEdit = onEdit,
         )
@@ -625,7 +645,11 @@ private fun StopBar(onStop: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.background)
-            .navigationBarsPadding()
+            .windowInsetsPadding(
+                WindowInsets.navigationBars.union(
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal),
+                ),
+            )
             .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
         StopButton(onStop = onStop)
@@ -658,152 +682,4 @@ internal fun snapSpeedScale(raw: Float): Double {
     if (!raw.isFinite()) return SPEED_SCALE_MAX
     val quantized = (raw.toDouble() * SPEED_STEPS_PER_UNIT).roundToInt().toDouble() / SPEED_STEPS_PER_UNIT
     return quantized.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX)
-}
-
-private fun formatFullPadSpeedSummary(panMax: Double, tiltMax: Double, scale: Double): String? {
-    if (panMax <= 0.0 || tiltMax <= 0.0) return null
-    return "Full pad: pan ${formatDegPerSecond(panMax * scale)} · tilt ${formatDegPerSecond(tiltMax * scale)}"
-}
-
-private val PreviewDevice = FoundDevice(
-    key = "a1b2c30de5f6",
-    name = "camx-studio",
-    host = "192.168.1.40",
-    port = DEFAULT_HTTP_PORT,
-    firmware = "camx-mini-1.3.0",
-    lastSeenMs = 1_000L,
-)
-
-private fun previewDeviceState(
-    armed: Boolean,
-    referenced: Boolean,
-    stopped: Boolean = false,
-    fault: String = "ok",
-): DeviceState = DeviceState(
-    apiMinor = 1,
-    epoch = 10L,
-    seq = 4L,
-    armed = armed,
-    referenced = referenced,
-    stopped = stopped,
-    moving = false,
-    fault = fault,
-    motion = MotionScales(speed = 0.75),
-    axes = listOf(
-        Axis(degrees = 24.5, minimum = -170.0, maximum = 170.0, speed = 60.0),
-        Axis(degrees = -8.0, minimum = -30.0, maximum = 50.0, speed = 40.0),
-    ),
-    presets = listOf(
-        Preset(valid = true, pan = 0.0, tilt = 0.0, name = "Center"),
-        Preset(valid = true, pan = -45.0, tilt = 10.0, name = "Desk"),
-        Preset(valid = true, pan = 90.0, tilt = -5.0, name = "Board"),
-    ),
-)
-
-@Composable
-private fun RemotePreviewHost(
-    darkTheme: Boolean,
-    sessionState: SessionState,
-) {
-    val model = remember(sessionState) { toRemoteUiModel(PreviewDevice, sessionState) }
-    CamxTheme(darkTheme = darkTheme) {
-        RemoteContent(
-            uiModel = model,
-            snackbarHostState = remember { SnackbarHostState() },
-            onDisconnect = {},
-            onRequestToken = {},
-            onToggleArm = {},
-            onOpenReference = {},
-            onCenter = {},
-            onSpeedChange = {},
-            onRecallPreset = {},
-            onEditPreset = {},
-            onStop = {},
-            onJog = {},
-            onNudge = {},
-        )
-    }
-}
-
-@Preview(name = "Remote Armed Light", showBackground = true)
-@Composable
-private fun RemoteArmedLightPreview() {
-    RemotePreviewHost(
-        darkTheme = false,
-        sessionState = SessionState(
-            link = Link.Online,
-            owned = true,
-            device = previewDeviceState(armed = true, referenced = true),
-        ),
-    )
-}
-
-@Preview(name = "Remote Armed Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun RemoteArmedDarkPreview() {
-    RemotePreviewHost(
-        darkTheme = true,
-        sessionState = SessionState(
-            link = Link.Online,
-            owned = true,
-            device = previewDeviceState(armed = true, referenced = true),
-        ),
-    )
-}
-
-@Preview(name = "Remote STOP Latched Light", showBackground = true)
-@Composable
-private fun RemoteStoppedLightPreview() {
-    RemotePreviewHost(
-        darkTheme = false,
-        sessionState = SessionState(
-            link = Link.Online,
-            owned = true,
-            device = previewDeviceState(armed = true, referenced = true, stopped = true, fault = "timing_fault"),
-        ),
-    )
-}
-
-@Preview(name = "Remote STOP Latched Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun RemoteStoppedDarkPreview() {
-    RemotePreviewHost(
-        darkTheme = true,
-        sessionState = SessionState(
-            link = Link.Online,
-            owned = true,
-            device = previewDeviceState(armed = true, referenced = true, stopped = true, fault = "timing_fault"),
-        ),
-    )
-}
-
-@Preview(name = "Remote Unauthorized Light", showBackground = true)
-@Composable
-private fun RemoteUnauthorizedLightPreview() {
-    RemotePreviewHost(
-        darkTheme = false,
-        sessionState = SessionState(link = Link.Unauthorized),
-    )
-}
-
-@Preview(name = "Remote Unauthorized Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun RemoteUnauthorizedDarkPreview() {
-    RemotePreviewHost(
-        darkTheme = true,
-        sessionState = SessionState(link = Link.Unauthorized),
-    )
-}
-
-@Preview(name = "Remote Wide Landscape", showBackground = true, widthDp = 840, heightDp = 420)
-@Composable
-private fun RemoteWideLandscapePreview() {
-    RemotePreviewHost(
-        darkTheme = true,
-        sessionState = SessionState(
-            link = Link.Online,
-            owned = true,
-            device = previewDeviceState(armed = true, referenced = true),
-        ),
-    )
 }

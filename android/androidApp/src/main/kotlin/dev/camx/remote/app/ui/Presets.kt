@@ -33,7 +33,6 @@ private val EMPTY_PRESET = Preset()
 @Composable
 fun PresetGrid(
     state: PresetsUiState,
-    supportsEdit: Boolean,
     onRecall: (Int) -> Unit,
     onEdit: (Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -45,7 +44,8 @@ fun PresetGrid(
                     PresetTile(
                         slot = slot,
                         preset = state.items.getOrNull(slot) ?: EMPTY_PRESET,
-                        supportsEdit = supportsEdit,
+                        canRecall = state.canRecallPreset,
+                        canEdit = state.canEditPreset,
                         onRecall = onRecall,
                         onEdit = onEdit,
                         modifier = Modifier.weight(1f),
@@ -61,7 +61,8 @@ fun PresetGrid(
 private fun PresetTile(
     slot: Int,
     preset: Preset,
-    supportsEdit: Boolean,
+    canRecall: Boolean,
+    canEdit: Boolean,
     onRecall: (Int) -> Unit,
     onEdit: (Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -72,7 +73,9 @@ private fun PresetTile(
     val containerColor = if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh
     val titleColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurface
     val metaColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurfaceVariant
-    val interactive = preset.valid || supportsEdit
+    val canTapRecall = preset.valid && canRecall
+    val canTapSave = !preset.valid && canEdit
+    val interactive = canTapRecall || canEdit
 
     Column(
         modifier
@@ -82,10 +85,19 @@ private fun PresetTile(
             .combinedClickable(
                 enabled = interactive,
                 role = Role.Button,
-                onClickLabel = if (preset.valid) "Move to preset" else if (supportsEdit) "Save preset" else null,
-                onLongClickLabel = if (supportsEdit) "Save or clear preset" else null,
-                onClick = { if (preset.valid) onRecall(slot) else if (supportsEdit) onEdit(slot) },
-                onLongClick = if (supportsEdit) {
+                onClickLabel = when {
+                    canTapRecall -> "Move to preset"
+                    canTapSave -> "Save preset"
+                    else -> null
+                },
+                onLongClickLabel = if (canEdit) "Save or clear preset" else null,
+                onClick = {
+                    when {
+                        canTapRecall -> onRecall(slot)
+                        canTapSave -> onEdit(slot)
+                    }
+                },
+                onLongClick = if (canEdit) {
                     { onEdit(slot) }
                 } else {
                     null
@@ -93,7 +105,8 @@ private fun PresetTile(
             )
             .clearAndSetSemantics {
                 contentDescription = if (preset.valid) {
-                    "Preset ${slot + 1}, $title, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
+                    val namePart = if (preset.name.isNotEmpty()) ", ${preset.name}" else ""
+                    "Preset ${slot + 1}$namePart, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
                 } else {
                     "Preset ${slot + 1}, empty"
                 }
@@ -135,7 +148,8 @@ private fun PresetGridPreview() {
                 Preset(),
                 Preset(valid = true, pan = 165.0, tilt = 40.0, name = "Whiteboard"),
             ),
-            canSavePreset = true,
+            canRecallPreset = true,
+            canEditPreset = true,
             supportsV11 = true,
         )
     }
@@ -143,7 +157,6 @@ private fun PresetGridPreview() {
         Surface {
             PresetGrid(
                 state = state,
-                supportsEdit = state.supportsV11,
                 onRecall = {},
                 onEdit = {},
                 modifier = Modifier.padding(16.dp),

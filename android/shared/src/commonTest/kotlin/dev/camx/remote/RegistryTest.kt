@@ -7,12 +7,15 @@ import dev.camx.remote.discovery.MAX_DISCOVERED_DEVICES
 import dev.camx.remote.discovery.parseManualAddress
 import dev.camx.remote.protocol.Beacon
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -164,5 +167,142 @@ class RegistryTest {
         val snapshot = registry.devices.first()
         assertEquals(registry.devices.value, snapshot)
         assertTrue(snapshot.size <= MAX_DISCOVERED_DEVICES)
+    }
+
+    @Test
+    fun enforcesFoundDeviceAndRegistryInvariantsAndManualFactory() {
+        val manual = FoundDevice.manual("10.0.0.9", 8080)
+        assertEquals("ip:10.0.0.9:8080", manual.key)
+        assertEquals("10.0.0.9", manual.name)
+        assertEquals("10.0.0.9", manual.host)
+        assertEquals(8080, manual.port)
+        assertEquals("", manual.firmware)
+        assertNull(manual.lastSeenMs)
+        assertTrue(manual.isManual)
+        assertEquals("http://10.0.0.9:8080", manual.baseUrl)
+
+        assertFailsWith<IllegalArgumentException> { FoundDevice("", "cam", "10.0.0.1", 80, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice("   ", "cam", "10.0.0.1", 80, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice("k", "cam", "", 80, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice("k", "cam", "   ", 80, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice("k", "cam", "10.0.0.1", 0, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice("k", "cam", "10.0.0.1", 65536, "", null) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice.manual(" ", 80) }
+        assertFailsWith<IllegalArgumentException> { FoundDevice.manual("10.0.0.1", 0) }
+        assertFailsWith<IllegalArgumentException> { DeviceRegistry(expiryMs = 0L) }
+        assertFailsWith<IllegalArgumentException> { DeviceRegistry(expiryMs = -100L) }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun replaceManualUpdatesAtomicallyPreservesOrderAndDeduplicates() = runTest {
+        val registry = DeviceRegistry()
+        registry.onBeacon(beacon("000000000001", name = "studio"), nowMs = 100)
+        registry.addManual("10.0.0.1", 80)
+
+        val emissions = mutableListOf<List<String>>()
+        val collector = launch(UnconfinedTestDispatcher(testScheduler)) {
+            registry.devices.collect { list -> emissions += list.map { it.key } }
+        }
+
+        registry.replaceManual(
+            listOf(
+                "10.0.0.20" to 80,
+                "10.0.0.10" to 8080,
+                "10.0.0.20" to 80,
+            ),
+        )
+        assertEquals(
+            listOf(
+                listOf("000000000001", "ip:10.0.0.1:80"),
+                listOf("000000000001", "ip:10.0.0.20:80", "ip:10.0.0.10:8080"),
+            ),
+            emissions,
+        )
+
+        // Invalid entry fails before mutating existing manual devices.
+        assertFailsWith<IllegalArgumentException> {
+            registry.replaceManual(listOf("10.0.0.30" to 80, "10.0.0.31" to 0))
+        }
+        assertEquals(
+            listOf("000000000001", "ip:10.0.0.20:80", "ip:10.0.0.10:8080"),
+            registry.devices.value.map { it.key },
+        )
+
+        registry.replaceManual(emptyList())
+        assertEquals(listOf("000000000001"), registry.devices.value.map { it.key })
+        collector.cancel()
+    }
+
+    @Test
+    fun tieBreaksDiscoveredDevicesWithEqualNamesDeterministicallyByKey() {
+        val registryA = DeviceRegistry()
+        registryA.onBeacon(beacon("00000000000c", name = "CAMX"), nowMs = 100)
+        registryA.onBeacon(beacon("00000000000a", name = "CAMX"), nowMs = 100)
+        registryA.onBeacon(beacon("00000000000b", name = "CAMX"), nowMs = 100)
+
+        val registryB = DeviceRegistry()
+        registryB.onBeacon(beacon("00000000000b", name = "CAMX"), nowMs = 100)
+        registryB.onBeacon(beacon("00000000000c", name = "CAMX"), nowMs = 100)
+        registryB.onBeacon(beacon("00000000000a", name = "CAMX"), nowMs = 100)
+
+        val expected = listOf("00000000000a", "00000000000b", "00000000000c")
+        assertEquals(expected, registryA.devices.value.map { it.key })
+        assertEquals(expected, registryB.devices.value.map { it.key })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun devicesFlowEmitsInitialUpdatesReplayCacheAndDeduplicatesNoOpMutations() = runTest {
+        val registry = DeviceRegistry()
+        assertEquals(listOf(emptyList()), registry.devices.replayCache)
+
+        val emissions = mutableListOf<List<String>>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            registry.devices.collect { list -> emissions += list.map { it.key } }
+        }
+        assertEquals(listOf(emptyList()), emissions)
+
+        // Live beacon update emits and refreshes replayCache.
+        registry.onBeacon(beacon("000000000001", name = "studio"), nowMs = 100)
+        assertEquals(listOf(emptyList(), listOf("000000000001")), emissions)
+        assertEquals(listOf(registry.devices.value), registry.devices.replayCache)
+
+        // No-op expire does not emit a duplicate snapshot.
+        registry.expire(nowMs = 200)
+        assertEquals(2, emissions.size)
+
+        // Adding manual emits; duplicate addManual does not.
+        registry.addManual("10.0.0.5", 80)
+        assertEquals(3, emissions.size)
+        assertEquals(listOf("000000000001", "ip:10.0.0.5:80"), emissions.last())
+        assertEquals(listOf(registry.devices.value), registry.devices.replayCache)
+
+        registry.addManual("10.0.0.5", 80)
+        assertEquals(3, emissions.size)
+
+        // Removing unknown or discovered keys does not emit.
+        registry.removeManual("ip:10.0.0.99:80")
+        registry.removeManual("000000000001")
+        assertEquals(3, emissions.size)
+
+        // Idempotent replaceManual does not emit; changing set emits once.
+        registry.replaceManual(listOf("10.0.0.5" to 80))
+        assertEquals(3, emissions.size)
+
+        registry.replaceManual(listOf("10.0.0.6" to 8080))
+        assertEquals(4, emissions.size)
+        assertEquals(listOf("000000000001", "ip:10.0.0.6:8080"), emissions.last())
+        assertEquals(listOf(registry.devices.value), registry.devices.replayCache)
+
+        // Expiring the beacon and removing the manual entry each emit once.
+        registry.expire(nowMs = 6_000)
+        assertEquals(5, emissions.size)
+        assertEquals(listOf("ip:10.0.0.6:8080"), emissions.last())
+
+        registry.removeManual("ip:10.0.0.6:8080")
+        assertEquals(6, emissions.size)
+        assertEquals(emptyList(), emissions.last())
+        assertEquals(listOf(emptyList()), registry.devices.replayCache)
     }
 }

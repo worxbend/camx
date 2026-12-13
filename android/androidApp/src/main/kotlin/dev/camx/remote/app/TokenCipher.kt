@@ -13,9 +13,14 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal sealed interface DecryptResult {
+    data class Decrypted(val token: String, val needsMigration: Boolean) : DecryptResult
+    data object Invalid : DecryptResult
+}
+
 internal interface TokenCipher {
     fun encrypt(plaintext: String): String
-    fun decrypt(stored: String): String?
+    fun decrypt(stored: String): DecryptResult
 }
 
 /**
@@ -23,7 +28,8 @@ internal interface TokenCipher {
  *
  * Stored format: `v1:<base64-iv>:<base64-ciphertext>`. Legacy unprefixed values are accepted on
  * read only when they pass [isValidApiToken] so upgrades migrate smoothly; corrupted or
- * key-invalidated entries return `null` so the user is re-prompted instead of crashing.
+ * key-invalidated entries return [DecryptResult.Invalid] so the user is re-prompted instead of
+ * crashing.
  */
 internal class AndroidKeyStoreTokenCipher(
     private val keyAlias: String = DEFAULT_KEY_ALIAS,
@@ -31,36 +37,66 @@ internal class AndroidKeyStoreTokenCipher(
     private val keyLock = Any()
 
     override fun encrypt(plaintext: String): String {
-        val secretKey = getOrCreateKey()
+        val lookup = getOrCreateKey()
+        return try {
+            encryptWithKey(lookup.key, plaintext)
+        } catch (e: GeneralSecurityException) {
+            if (!lookup.preExisting) throw IOException("Unable to encrypt API token", e)
+            encryptWithFreshKey(plaintext)
+        } catch (e: ProviderException) {
+            if (!lookup.preExisting) throw IOException("Unable to encrypt API token", e)
+            encryptWithFreshKey(plaintext)
+        }
+    }
+
+    override fun decrypt(stored: String): DecryptResult {
+        if (!stored.startsWith(PREFIX_V1)) {
+            return if (isValidApiToken(stored)) {
+                DecryptResult.Decrypted(stored, needsMigration = true)
+            } else {
+                DecryptResult.Invalid
+            }
+        }
+        val (iv, ciphertext) = decodeV1(stored) ?: return DecryptResult.Invalid
+        val secretKey = findExistingKey() ?: return DecryptResult.Invalid
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            encodeV1(cipher.iv, ciphertext)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plaintextBytes: ByteArray? = cipher.doFinal(ciphertext)
+            val plaintext = plaintextBytes?.toString(Charsets.UTF_8) ?: return DecryptResult.Invalid
+            if (isValidApiToken(plaintext)) {
+                DecryptResult.Decrypted(plaintext, needsMigration = false)
+            } else {
+                DecryptResult.Invalid
+            }
+        } catch (_: GeneralSecurityException) {
+            DecryptResult.Invalid
+        } catch (_: ProviderException) {
+            DecryptResult.Invalid
+        } catch (_: IllegalArgumentException) {
+            DecryptResult.Invalid
+        }
+    }
+
+    private fun encryptWithKey(secretKey: SecretKey, plaintext: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val ciphertext: ByteArray? = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val iv: ByteArray? = cipher.iv
+        if (iv == null || iv.size != GCM_IV_BYTES || ciphertext == null || ciphertext.size < GCM_TAG_BYTES) {
+            throw IOException("AndroidKeyStore returned invalid AES-GCM output")
+        }
+        return encodeV1(iv, ciphertext)
+    }
+
+    private fun encryptWithFreshKey(plaintext: String): String {
+        val freshKey = recreateKey()
+        return try {
+            encryptWithKey(freshKey, plaintext)
         } catch (e: GeneralSecurityException) {
             throw IOException("Unable to encrypt API token", e)
         } catch (e: ProviderException) {
             throw IOException("Unable to encrypt API token", e)
-        }
-    }
-
-    override fun decrypt(stored: String): String? {
-        if (!stored.startsWith(PREFIX_V1)) {
-            return stored.takeIf(::isValidApiToken)
-        }
-        val (iv, ciphertext) = decodeV1(stored) ?: return null
-        val secretKey = findExistingKey() ?: return null
-        return try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plaintext = cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
-            plaintext.takeIf(::isValidApiToken)
-        } catch (_: GeneralSecurityException) {
-            null
-        } catch (_: ProviderException) {
-            null
-        } catch (_: IllegalArgumentException) {
-            null
         }
     }
 
@@ -76,7 +112,7 @@ internal class AndroidKeyStoreTokenCipher(
         }
     }
 
-    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
+    private fun getOrCreateKey(): KeyLookup = synchronized(keyLock) {
         try {
             val keyStore = loadKeyStore()
             val existing = try {
@@ -88,7 +124,23 @@ internal class AndroidKeyStoreTokenCipher(
                 deleteInvalidatedKey(keyStore)
                 null
             }
-            existing ?: generateKey()
+            if (existing != null) {
+                KeyLookup(existing, preExisting = true)
+            } else {
+                KeyLookup(generateKey(), preExisting = false)
+            }
+        } catch (e: GeneralSecurityException) {
+            throw IOException("Unable to access AndroidKeyStore", e)
+        } catch (e: ProviderException) {
+            throw IOException("Unable to access AndroidKeyStore", e)
+        }
+    }
+
+    private fun recreateKey(): SecretKey = synchronized(keyLock) {
+        try {
+            val keyStore = loadKeyStore()
+            deleteInvalidatedKey(keyStore)
+            generateKey()
         } catch (e: GeneralSecurityException) {
             throw IOException("Unable to access AndroidKeyStore", e)
         } catch (e: ProviderException) {
@@ -118,11 +170,14 @@ internal class AndroidKeyStoreTokenCipher(
             .setRandomizedEncryptionRequired(true)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        val generated: SecretKey? = generator.generateKey()
+        return generated ?: throw IOException("AndroidKeyStore returned null key")
     }
 
     private fun loadKeyStore(): KeyStore =
         KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+    private data class KeyLookup(val key: SecretKey, val preExisting: Boolean)
 
     internal companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -130,6 +185,8 @@ internal class AndroidKeyStoreTokenCipher(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val KEY_SIZE_BITS = 256
         private const val GCM_TAG_BITS = 128
+        internal const val GCM_IV_BYTES = 12
+        internal const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
         private const val PREFIX_V1 = "v1:"
 
         internal fun encodeV1(iv: ByteArray, ciphertext: ByteArray): String {
@@ -143,9 +200,13 @@ internal class AndroidKeyStoreTokenCipher(
             if (parts.size != 2 || parts[0].isEmpty() || parts[1].isEmpty()) return null
             val decoder = Base64.getDecoder()
             return try {
-                val iv = decoder.decode(parts[0])
-                val ciphertext = decoder.decode(parts[1])
-                if (iv.isEmpty() || ciphertext.isEmpty()) null else iv to ciphertext
+                val iv: ByteArray? = decoder.decode(parts[0])
+                val ciphertext: ByteArray? = decoder.decode(parts[1])
+                if (iv == null || iv.size != GCM_IV_BYTES || ciphertext == null || ciphertext.size < GCM_TAG_BYTES) {
+                    null
+                } else {
+                    iv to ciphertext
+                }
             } catch (_: IllegalArgumentException) {
                 null
             }

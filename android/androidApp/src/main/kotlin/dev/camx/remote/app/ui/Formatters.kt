@@ -1,9 +1,12 @@
 package dev.camx.remote.app.ui
 
+import dev.camx.remote.protocol.SPEED_SCALE_MAX
+import dev.camx.remote.protocol.SPEED_SCALE_MIN
 import java.util.Locale
+import kotlin.math.roundToInt
 
 internal const val UNKNOWN_READOUT = "—"
-private const val UNICODE_MINUS = '\u2212'
+internal const val UNICODE_MINUS = '\u2212'
 
 /**
  * Formats an angle in degrees using [Locale.US], explicit sign, Unicode minus,
@@ -42,6 +45,25 @@ fun formatDegPerSecond(value: Double): String {
     val normalized = if (value == 0.0) 0.0 else value
     val formatted = String.format(Locale.US, "%.1f\u00b0/s", normalized)
     return if (isFormattedNegativeZero(formatted)) formatted.substring(1) else formatted
+}
+
+/** Formats a motion speed scale (clamped to the protocol range) as a whole percentage. */
+internal fun formatSpeedPercent(scale: Double): String {
+    if (!scale.isFinite()) return UNKNOWN_READOUT
+    val clamped = scale.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX)
+    return "${(clamped * 100.0).roundToInt()} %"
+}
+
+/** Formats the full-deflection pan/tilt speed summary, or null when axis speeds are unavailable. */
+internal fun formatFullPadSpeedSummary(
+    panMaxSpeed: Double,
+    tiltMaxSpeed: Double,
+    scale: Double,
+): String? {
+    if (!panMaxSpeed.isFinite() || !tiltMaxSpeed.isFinite() || !scale.isFinite()) return null
+    if (panMaxSpeed <= 0.0 || tiltMaxSpeed <= 0.0) return null
+    val clamped = scale.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX)
+    return "Full pad: pan ${formatDegPerSecond(panMaxSpeed * clamped)} · tilt ${formatDegPerSecond(tiltMaxSpeed * clamped)}"
 }
 
 /**

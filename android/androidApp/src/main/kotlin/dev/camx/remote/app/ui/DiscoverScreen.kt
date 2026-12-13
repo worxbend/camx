@@ -13,13 +13,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -48,10 +53,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -71,6 +78,8 @@ private const val FRESHNESS_TICK_MS = 500L
 private const val SIGNAL_FADING_MS = 2_500L
 private val MAX_CONTENT_WIDTH = 680.dp
 
+private const val IP_ERROR_TEXT = "Enter an IPv4 address, optionally with :port"
+
 private const val ITEM_HEADER = "header"
 private const val ITEM_SEARCHING = "searching"
 private const val ITEM_DEVICE = "device"
@@ -79,32 +88,39 @@ private const val ITEM_MANUAL_ADD = "manual_add"
 
 @Composable
 fun DiscoverScreen(
-    devices: List<FoundDevice>,
-    discoveryError: String?,
+    uiState: DiscoverUiState,
     now: () -> Long,
-    snackbarHostState: SnackbarHostState,
+    snackbarHostState: SnackbarHostState?,
     onStartDiscovery: () -> Unit,
     onStopDiscovery: () -> Unit,
     onConnect: (FoundDevice) -> Unit,
     onForget: (FoundDevice) -> Unit,
     onAddManual: (String) -> Boolean,
+    isActive: Boolean = true,
 ) {
     val latestStartDiscovery by rememberUpdatedState(onStartDiscovery)
     val latestStopDiscovery by rememberUpdatedState(onStopDiscovery)
     val latestNow by rememberUpdatedState(now)
 
-    LifecycleStartEffect(Unit) {
-        latestStartDiscovery()
-        onStopOrDispose { latestStopDiscovery() }
+    // Key on isActive so returning mid-crossfade (while still composed) restarts UDP discovery.
+    LifecycleStartEffect(isActive) {
+        if (isActive) {
+            latestStartDiscovery()
+        }
+        onStopOrDispose {
+            if (isActive) {
+                latestStopDiscovery()
+            }
+        }
     }
 
-    val hasBeaconDevices = remember(devices) { devices.any { !it.isManual } }
+    val hasBeaconDevices = remember(uiState.devices) { uiState.devices.any { !it.isManual } }
     val currentTimeMs = remember { mutableLongStateOf(latestNow()) }
     val nowProvider = remember(currentTimeMs) { { currentTimeMs.longValue } }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(lifecycleOwner, hasBeaconDevices) {
-        if (!hasBeaconDevices) return@LaunchedEffect
+    LaunchedEffect(lifecycleOwner, isActive, hasBeaconDevices) {
+        if (!isActive || !hasBeaconDevices) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 currentTimeMs.longValue = latestNow()
@@ -114,8 +130,7 @@ fun DiscoverScreen(
     }
 
     DiscoverContent(
-        devices = devices,
-        discoveryError = discoveryError,
+        uiState = uiState,
         nowProvider = nowProvider,
         snackbarHostState = snackbarHostState,
         onConnect = onConnect,
@@ -126,22 +141,28 @@ fun DiscoverScreen(
 
 @Composable
 fun DiscoverContent(
-    devices: List<FoundDevice>,
-    discoveryError: String?,
+    uiState: DiscoverUiState,
     nowProvider: () -> Long,
-    snackbarHostState: SnackbarHostState,
+    snackbarHostState: SnackbarHostState?,
     onConnect: (FoundDevice) -> Unit,
     onForget: (FoundDevice) -> Unit,
     onAddManual: (String) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val devices = uiState.devices
+    val discoveryError = uiState.discoveryError
     val beaconCount = remember(devices) { devices.count { !it.isManual } }
     val layoutDirection = LocalLayoutDirection.current
 
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout),
+        snackbarHost = {
+            snackbarHostState?.let { hostState ->
+                SnackbarHost(hostState, modifier = Modifier.imePadding())
+            }
+        },
     ) { padding ->
         val itemWidth = Modifier
             .widthIn(max = MAX_CONTENT_WIDTH)
@@ -150,6 +171,7 @@ fun DiscoverContent(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .consumeWindowInsets(padding)
                 .imePadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
             contentPadding = PaddingValues(
@@ -175,7 +197,11 @@ fun DiscoverContent(
                 }
             }
             item(key = ITEM_SEARCHING, contentType = ITEM_SEARCHING) {
-                SearchingHeader(count = beaconCount, modifier = itemWidth)
+                SearchingHeader(
+                    count = beaconCount,
+                    isSearching = discoveryError == null,
+                    modifier = itemWidth,
+                )
             }
             items(
                 items = devices,
@@ -208,7 +234,44 @@ fun DiscoverContent(
 }
 
 @Composable
-private fun SearchingHeader(count: Int, modifier: Modifier = Modifier) {
+private fun SearchingHeader(
+    count: Int,
+    isSearching: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val status = when {
+        !isSearching -> "Discovery paused"
+        count == 0 -> "Searching for cameras…"
+        count == 1 -> "1 camera found"
+        else -> "$count cameras found"
+    }
+    val subtitle = if (isSearching) {
+        "Listening for beacons. Phone and camera must share a network."
+    } else {
+        "Broadcast discovery unavailable. Add the camera by IP below."
+    }
+    SectionCard(modifier.animateContentSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (isSearching) {
+                SearchingPulse(accent = MaterialTheme.colorScheme.primary)
+            } else {
+                StaticRadarIcon(accent = MaterialTheme.colorScheme.outline)
+            }
+            Spacer(Modifier.width(18.dp))
+            Column(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
+                Text(status, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchingPulse(accent: Color) {
     val transition = rememberInfiniteTransition(label = "search")
     val phase = transition.animateFloat(
         initialValue = 0f,
@@ -216,54 +279,65 @@ private fun SearchingHeader(count: Int, modifier: Modifier = Modifier) {
         animationSpec = infiniteRepeatable(tween(2_400, easing = LinearEasing), RepeatMode.Restart),
         label = "pulse",
     )
-    val accent = MaterialTheme.colorScheme.primary
-    val status = when (count) {
-        0 -> "Searching for cameras…"
-        1 -> "1 camera found"
-        else -> "$count cameras found"
-    }
-    SectionCard(modifier.animateContentSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Spacer(
-                Modifier
-                    .size(72.dp)
-                    .drawWithCache {
-                        val maxR = size.minDimension / 2f
-                        if (maxR <= 0f) return@drawWithCache onDrawBehind {}
-                        val centerOffset = Offset(size.width / 2f, size.height / 2f)
-                        val ringStroke = Stroke(2.dp.toPx())
-                        val dotRadius = maxR * 0.18f
+    Spacer(
+        Modifier
+            .size(72.dp)
+            .drawWithCache {
+                val maxR = size.minDimension / 2f
+                if (maxR <= 0f) return@drawWithCache onDrawBehind {}
+                val centerOffset = Offset(size.width / 2f, size.height / 2f)
+                val ringStroke = Stroke(2.dp.toPx())
+                val dotRadius = maxR * 0.18f
 
-                        onDrawBehind {
-                            val currentPhase = phase.value
-                            for (i in 0 until 3) {
-                                val p = (currentPhase + i / 3f) % 1f
-                                drawCircle(
-                                    color = accent.copy(alpha = (1f - p) * 0.55f),
-                                    radius = maxR * p,
-                                    center = centerOffset,
-                                    style = ringStroke,
-                                )
-                            }
-                            drawCircle(
-                                brush = ChampagneGradient,
-                                radius = dotRadius,
-                                center = centerOffset,
-                            )
-                        }
-                    },
-            )
-            Spacer(Modifier.width(18.dp))
-            Column(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
-                Text(status, style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "Listening for beacons. Phone and camera must share a network.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
+                onDrawBehind {
+                    val currentPhase = phase.value
+                    for (i in 0 until 3) {
+                        val p = (currentPhase + i / 3f) % 1f
+                        drawCircle(
+                            color = accent.copy(alpha = (1f - p) * 0.55f),
+                            radius = maxR * p,
+                            center = centerOffset,
+                            style = ringStroke,
+                        )
+                    }
+                    drawCircle(
+                        brush = ChampagneGradient,
+                        radius = dotRadius,
+                        center = centerOffset,
+                    )
+                }
+            },
+    )
+}
+
+@Composable
+private fun StaticRadarIcon(accent: Color) {
+    Spacer(
+        Modifier
+            .size(72.dp)
+            .drawWithCache {
+                val maxR = size.minDimension / 2f
+                if (maxR <= 0f) return@drawWithCache onDrawBehind {}
+                val centerOffset = Offset(size.width / 2f, size.height / 2f)
+                val ringStroke = Stroke(2.dp.toPx())
+                val ringRadius = maxR * 0.65f
+                val dotRadius = maxR * 0.18f
+
+                onDrawBehind {
+                    drawCircle(
+                        color = accent.copy(alpha = 0.35f),
+                        radius = ringRadius,
+                        center = centerOffset,
+                        style = ringStroke,
+                    )
+                    drawCircle(
+                        color = accent.copy(alpha = 0.6f),
+                        radius = dotRadius,
+                        center = centerOffset,
+                    )
+                }
+            },
+    )
 }
 
 @Composable
@@ -297,10 +371,12 @@ private fun DeviceCard(
             Column(Modifier.weight(1f)) {
                 Text(device.name, style = MaterialTheme.typography.titleMedium)
                 val origin = if (device.isManual) "saved, added by IP" else device.firmware
-                val endpoint = device.host + if (device.port != DEFAULT_HTTP_PORT) ":${device.port}" else ""
-                val detail = listOf(endpoint, origin)
-                    .filter(String::isNotEmpty)
-                    .joinToString(" · ")
+                val endpoint = if (device.port != DEFAULT_HTTP_PORT) "${device.host}:${device.port}" else device.host
+                val detail = when {
+                    endpoint.isEmpty() -> origin
+                    origin.isEmpty() -> endpoint
+                    else -> "$endpoint · $origin"
+                }
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val lastSeenMs = device.lastSeenMs
@@ -344,19 +420,28 @@ private fun ManualAddCard(onAdd: (String) -> Boolean, modifier: Modifier = Modif
         )
         OutlinedTextField(
             value = text,
-            onValueChange = { text = it; error = false },
+            onValueChange = {
+                text = it
+                error = false
+            },
             label = { Text("IP address, e.g. 192.168.1.40") },
             singleLine = true,
             isError = error,
             supportingText = if (error) {
-                { Text("Enter an IPv4 address, optionally with :port") }
+                { Text(IP_ERROR_TEXT) }
             } else {
                 null
             },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Go,
+            ),
             keyboardActions = KeyboardActions(onGo = { submit() }),
             shape = MaterialTheme.shapes.large,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { if (error) error(IP_ERROR_TEXT) },
         )
         GradientButton("Connect", onClick = submit, enabled = text.isNotBlank(), modifier = Modifier.fillMaxWidth())
     }
@@ -377,38 +462,39 @@ private fun DiscoverContentDarkPreview() {
 @Composable
 private fun DiscoverPreviewBody(darkTheme: Boolean) {
     val previewNow = 10_000L
-    val devices = remember {
-        listOf(
-            FoundDevice(
-                key = "a1b2c30de5f6",
-                name = "camx-studio",
-                host = "192.168.1.40",
-                port = DEFAULT_HTTP_PORT,
-                firmware = "camx-mini-1.3.0",
-                lastSeenMs = 9_500L,
-            ),
-            FoundDevice(
-                key = "b2c3d41ef607",
-                name = "camx-b-cam",
-                host = "192.168.1.41",
-                port = DEFAULT_HTTP_PORT,
-                firmware = "camx-mini-1.3.0",
-                lastSeenMs = 6_000L,
-            ),
-            FoundDevice(
-                key = "ip:192.168.1.50:8080",
-                name = "192.168.1.50",
-                host = "192.168.1.50",
-                port = 8080,
-                firmware = "",
-                lastSeenMs = null,
+    val uiState = remember {
+        DiscoverUiState(
+            devices = listOf(
+                FoundDevice(
+                    key = "a1b2c30de5f6",
+                    name = "camx-studio",
+                    host = "192.168.1.40",
+                    port = DEFAULT_HTTP_PORT,
+                    firmware = "camx-mini-1.3.0",
+                    lastSeenMs = 9_500L,
+                ),
+                FoundDevice(
+                    key = "b2c3d41ef607",
+                    name = "camx-b-cam",
+                    host = "192.168.1.41",
+                    port = DEFAULT_HTTP_PORT,
+                    firmware = "camx-mini-1.3.0",
+                    lastSeenMs = 6_000L,
+                ),
+                FoundDevice(
+                    key = "ip:192.168.1.50:8080",
+                    name = "192.168.1.50",
+                    host = "192.168.1.50",
+                    port = 8080,
+                    firmware = "",
+                    lastSeenMs = null,
+                ),
             ),
         )
     }
     CamxTheme(darkTheme = darkTheme) {
         DiscoverContent(
-            devices = devices,
-            discoveryError = null,
+            uiState = uiState,
             nowProvider = { previewNow },
             snackbarHostState = remember { SnackbarHostState() },
             onConnect = {},

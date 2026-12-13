@@ -21,9 +21,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.camx.remote.app.ui.CamxTheme
 import dev.camx.remote.app.ui.DiscoverScreen
+import dev.camx.remote.app.ui.RemoteRouteState
 import dev.camx.remote.app.ui.RemoteScreen
 import dev.camx.remote.app.ui.TokenDialog
-import dev.camx.remote.session.SessionState
+import dev.camx.remote.discovery.FoundDevice
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CamxViewModel by viewModels {
@@ -43,58 +48,110 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 internal fun CamxApp(viewModel: CamxViewModel) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val currentActiveDevice by viewModel.activeDevice.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(viewModel, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            viewModel.effects.collect { effect ->
-                when (effect) {
-                    is CamxUiEffect.ShowMessage -> snackbarHostState.showSnackbar(effect.text)
+            // Immediate dispatch prevents dropping a buffered Channel notice right at ON_STOP.
+            withContext(Dispatchers.Main.immediate) {
+                var snackbarJob: Job? = null
+                viewModel.effects.collect { effect ->
+                    when (effect) {
+                        is CamxUiEffect.ShowMessage -> {
+                            snackbarJob?.cancel()
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            snackbarJob = launch {
+                                snackbarHostState.showSnackbar(effect.text)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     AnimatedContent(
-        targetState = uiState.activeDevice,
+        targetState = currentActiveDevice,
         transitionSpec = { fadeIn() togetherWith fadeOut() },
         contentKey = { it?.key },
         label = "screen",
-    ) { activeDevice ->
-        if (activeDevice == null) {
-            DiscoverScreen(
-                devices = uiState.devices,
-                discoveryError = uiState.discoveryError,
-                now = viewModel::now,
+    ) { targetDevice ->
+        if (targetDevice == null) {
+            DiscoverRoute(
+                isActive = currentActiveDevice == null,
+                viewModel = viewModel,
                 snackbarHostState = snackbarHostState,
-                onStartDiscovery = viewModel::startDiscovery,
-                onStopDiscovery = viewModel::stopDiscovery,
-                onConnect = viewModel::connect,
-                onForget = viewModel::forget,
-                onAddManual = viewModel::addManual,
             )
         } else {
-            RemoteScreen(
-                activeDevice = activeDevice,
-                sessionState = uiState.sessionState ?: SessionState(),
+            RemoteRoute(
+                targetDevice = targetDevice,
+                isActive = currentActiveDevice?.key == targetDevice.key,
+                viewModel = viewModel,
                 snackbarHostState = snackbarHostState,
-                onDisconnect = viewModel::disconnect,
-                onRequestToken = { viewModel.requestToken(activeDevice) },
-                onSend = viewModel::send,
-                onStop = viewModel::stop,
-                onJog = viewModel::jog,
-                onNudge = viewModel::nudge,
             )
         }
     }
 
-    BackHandler(enabled = uiState.activeDevice != null) {
+    BackHandler(enabled = currentActiveDevice != null) {
         viewModel.disconnect()
     }
 
-    uiState.tokenRequest?.let { device ->
+    TokenPromptHost(viewModel = viewModel)
+}
+
+@Composable
+private fun DiscoverRoute(
+    isActive: Boolean,
+    viewModel: CamxViewModel,
+    snackbarHostState: SnackbarHostState,
+) {
+    val discoverUiState by viewModel.discoverUiState.collectAsStateWithLifecycle()
+    DiscoverScreen(
+        uiState = discoverUiState,
+        isActive = isActive,
+        now = viewModel::now,
+        snackbarHostState = snackbarHostState.takeIf { isActive },
+        onStartDiscovery = viewModel::startDiscovery,
+        onStopDiscovery = viewModel::stopDiscovery,
+        onConnect = viewModel::connect,
+        onForget = viewModel::forget,
+        onAddManual = viewModel::addManual,
+    )
+}
+
+@Composable
+private fun RemoteRoute(
+    targetDevice: FoundDevice,
+    isActive: Boolean,
+    viewModel: CamxViewModel,
+    snackbarHostState: SnackbarHostState,
+) {
+    val liveRouteState by viewModel.remoteRouteState.collectAsStateWithLifecycle()
+    val retainedState = remember(targetDevice.key) { RouteStateHolder() }
+    val matchingState = liveRouteState?.takeIf { it.device.key == targetDevice.key }
+    if (matchingState != null) {
+        retainedState.value = matchingState
+    }
+    val routeState = matchingState ?: retainedState.value ?: return
+
+    RemoteScreen(
+        routeState = routeState,
+        snackbarHostState = snackbarHostState.takeIf { isActive },
+        onDisconnect = viewModel::disconnect,
+        onRequestToken = { viewModel.requestToken(targetDevice) },
+        onSend = viewModel::send,
+        onStop = viewModel::stop,
+        onJog = viewModel::jog,
+        onNudge = viewModel::nudge,
+    )
+}
+
+@Composable
+private fun TokenPromptHost(viewModel: CamxViewModel) {
+    val tokenRequest by viewModel.tokenRequest.collectAsStateWithLifecycle()
+    tokenRequest?.let { device ->
         TokenDialog(
             device = device,
             onDismiss = viewModel::dismissToken,
@@ -102,3 +159,5 @@ internal fun CamxApp(viewModel: CamxViewModel) {
         )
     }
 }
+
+private class RouteStateHolder(var value: RemoteRouteState? = null)
