@@ -1,25 +1,57 @@
 package dev.camx.remote.app
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.camx.remote.discovery.parseManualAddress
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import java.io.IOException
 
-private val Context.cameras by preferencesDataStore(name = "camx_cameras")
+private val Context.cameras by preferencesDataStore(
+    name = "camx_cameras",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
+
+internal interface SavedCameraRepository {
+    val addresses: Flow<List<Pair<String, Int>>>
+    suspend fun add(host: String, port: Int)
+    suspend fun remove(host: String, port: Int)
+}
 
 /** Cameras added by IP, as "host:port", so they are listed again at the next launch. */
-class SavedCameras(private val context: Context) {
-    suspend fun all(): List<Pair<String, Int>> =
-        context.cameras.data.first()[MANUAL].orEmpty().mapNotNull(::parseManualAddress)
+class SavedCameras internal constructor(
+    private val store: DataStore<Preferences>,
+) : SavedCameraRepository {
+    constructor(context: Context) : this((context.applicationContext ?: context).cameras)
 
-    suspend fun add(host: String, port: Int) {
-        context.cameras.edit { it[MANUAL] = it[MANUAL].orEmpty() + "$host:$port" }
+    override val addresses: Flow<List<Pair<String, Int>>> = store.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { prefs ->
+            prefs[MANUAL]
+                .orEmpty()
+                .mapNotNull(::parseManualAddress)
+                .sortedWith(compareBy<Pair<String, Int>>({ it.first }, { it.second }))
+        }
+
+    override suspend fun add(host: String, port: Int) {
+        store.edit { prefs ->
+            prefs[MANUAL] = prefs[MANUAL].orEmpty() + "$host:$port"
+        }
     }
 
-    suspend fun remove(host: String, port: Int) {
-        context.cameras.edit { it[MANUAL] = it[MANUAL].orEmpty() - "$host:$port" }
+    override suspend fun remove(host: String, port: Int) {
+        store.edit { prefs ->
+            prefs[MANUAL] = prefs[MANUAL].orEmpty() - "$host:$port"
+        }
     }
 
     private companion object {

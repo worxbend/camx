@@ -1,5 +1,6 @@
 package dev.camx.remote.app.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,12 +9,14 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -37,212 +40,445 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.camx.remote.app.CamxViewModel
-import dev.camx.remote.app.Connection
+import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
+import dev.camx.remote.discovery.FoundDevice
+import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.DeviceState
+import dev.camx.remote.protocol.JogVector
+import dev.camx.remote.protocol.MotionScales
+import dev.camx.remote.protocol.PRESET_SLOTS
+import dev.camx.remote.protocol.Preset
+import dev.camx.remote.protocol.SPEED_SCALE_MAX
+import dev.camx.remote.protocol.SPEED_SCALE_MIN
+import dev.camx.remote.protocol.SPEED_SCALE_STEP
 import dev.camx.remote.session.Link
 import dev.camx.remote.session.SessionState
 import kotlin.math.roundToInt
 
-// Mechanical envelope of the CAMX Mini; the live limits come from the device state.
-private const val PAN_LIMIT = 170.0
-private const val TILT_MIN = -30.0
-private const val TILT_MAX = 50.0
+private val WIDE_LAYOUT_MIN_WIDTH = 600.dp
+private val TALL_WIDE_MIN_HEIGHT = 580.dp
+private val MAX_JOG_PAD_SIZE = 340.dp
+private val PROGRESS_BAR_HEIGHT = 2.dp
+private val TightPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val SPEED_RANGE = SPEED_SCALE_MIN.toFloat()..SPEED_SCALE_MAX.toFloat()
+private val SPEED_STEPS_PER_UNIT = (1.0 / SPEED_SCALE_STEP).roundToInt()
+private val SPEED_SLIDER_STEPS =
+    (((SPEED_SCALE_MAX - SPEED_SCALE_MIN) / SPEED_SCALE_STEP).roundToInt() - 1).coerceAtLeast(0)
+
+private const val DIALOG_TAG_REFERENCE = "reference"
+private const val DIALOG_TAG_PRESET = "preset"
+
+internal sealed interface RemoteDialog {
+    data object Reference : RemoteDialog
+    data class Preset(val slot: Int) : RemoteDialog
+}
+
+internal val RemoteDialogSaver = listSaver<RemoteDialog?, Any>(
+    save = { dialog ->
+        when (dialog) {
+            null -> emptyList()
+            RemoteDialog.Reference -> listOf(DIALOG_TAG_REFERENCE)
+            is RemoteDialog.Preset -> listOf(DIALOG_TAG_PRESET, dialog.slot)
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            DIALOG_TAG_REFERENCE -> RemoteDialog.Reference
+            DIALOG_TAG_PRESET -> (saved.getOrNull(1) as? Int)
+                ?.takeIf { it in 0 until PRESET_SLOTS }
+                ?.let(RemoteDialog::Preset)
+            else -> null
+        }
+    },
+)
+
+/** Stateful route connecting session snapshots and modal dialogs to the stateless [RemoteContent]. */
 @Composable
-fun RemoteScreen(vm: CamxViewModel, connection: Connection) {
-    val ui by connection.session.state.collectAsStateWithLifecycle()
-    val device = ui.device
-    val snackbar = remember { SnackbarHostState() }
-    var dialog by rememberSaveable { mutableStateOf<String?>(null) }
-    var presetSlot by rememberSaveable { mutableStateOf<Int?>(null) }
+fun RemoteScreen(
+    activeDevice: FoundDevice,
+    sessionState: SessionState,
+    snackbarHostState: SnackbarHostState,
+    onDisconnect: () -> Unit,
+    onRequestToken: () -> Unit,
+    onSend: (Command) -> Unit,
+    onStop: () -> Unit,
+    onJog: (JogVector) -> Unit,
+    onNudge: (JogVector) -> Unit,
+) {
+    val uiModel = remember(activeDevice, sessionState) {
+        toRemoteUiModel(activeDevice, sessionState)
+    }
+    var activeDialog by rememberSaveable(activeDevice.key, stateSaver = RemoteDialogSaver) {
+        mutableStateOf<RemoteDialog?>(null)
+    }
 
-    LaunchedEffect(ui.notice?.id) { ui.notice?.let { snackbar.showSnackbar(it.text) } }
+    RemoteContent(
+        uiModel = uiModel,
+        snackbarHostState = snackbarHostState,
+        onDisconnect = onDisconnect,
+        onRequestToken = onRequestToken,
+        onToggleArm = { armed -> onSend(if (armed) Command.Disarm else Command.Arm) },
+        onOpenReference = { activeDialog = RemoteDialog.Reference },
+        onCenter = { onSend(Command.Center) },
+        onSpeedChange = { speed -> onSend(Command.Motion(speed)) },
+        onRecallPreset = { slot -> onSend(Command.PresetMove(slot)) },
+        onEditPreset = { slot -> activeDialog = RemoteDialog.Preset(slot) },
+        onStop = onStop,
+        onJog = onJog,
+        onNudge = onNudge,
+    )
+
+    val device = sessionState.device
+    when (val dialog = activeDialog) {
+        null -> Unit
+        RemoteDialog.Reference -> if (device != null) {
+            ReferenceDialog(
+                panAxis = device.pan,
+                tiltAxis = device.tilt,
+                lastPose = device.lastPose,
+                onDismiss = { activeDialog = null },
+                onConfirm = { pan, tilt ->
+                    activeDialog = null
+                    onSend(Command.Reference(pan, tilt))
+                },
+            )
+        }
+        is RemoteDialog.Preset -> if (device != null) {
+            val preset = device.presets.getOrNull(dialog.slot) ?: Preset()
+            PresetDialog(
+                slot = dialog.slot,
+                preset = preset,
+                canSave = uiModel.canSavePreset,
+                supportsV11 = uiModel.supportsV11,
+                onSave = { name ->
+                    activeDialog = null
+                    onSend(Command.PresetSave(dialog.slot, name))
+                },
+                onClear = {
+                    activeDialog = null
+                    onSend(Command.PresetClear(dialog.slot))
+                },
+                onDismiss = { activeDialog = null },
+            )
+        }
+    }
+}
+
+/** Stateless remote presentation consuming narrow immutable state slices for Strong Skipping. */
+@Composable
+fun RemoteContent(
+    uiModel: RemoteUiModel,
+    snackbarHostState: SnackbarHostState,
+    onDisconnect: () -> Unit,
+    onRequestToken: () -> Unit,
+    onToggleArm: (armed: Boolean) -> Unit,
+    onOpenReference: () -> Unit,
+    onCenter: () -> Unit,
+    onSpeedChange: (Double) -> Unit,
+    onRecallPreset: (Int) -> Unit,
+    onEditPreset: (Int) -> Unit,
+    onStop: () -> Unit,
+    onJog: (JogVector) -> Unit,
+    onNudge: (JogVector) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    // Read container dimensions directly instead of BoxWithConstraints to avoid extra subcomposition.
+    val containerSize = LocalWindowInfo.current.containerSize
+    val density = LocalDensity.current
+    val isWideLayout = with(density) { containerSize.width.toDp() >= WIDE_LAYOUT_MIN_WIDTH }
+    val showReadoutInLeftPane = with(density) { containerSize.height.toDp() >= TALL_WIDE_MIN_HEIGHT }
 
     Scaffold(
+        modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            Column {
-                CenterAlignedTopAppBar(
-                    title = {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(connection.device.name, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "${connection.device.host} · ${linkLabel(ui.link)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = vm::disconnect) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to cameras")
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                )
-                if (ui.pendingOp != null || ui.link == Link.Connecting) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-                }
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = { RemoteTopBar(state = uiModel.topBar, onDisconnect = onDisconnect) },
+        bottomBar = {
+            if (!isWideLayout) {
+                StopBar(onStop = onStop)
             }
         },
-        bottomBar = { StopBar(onStop = vm::stop) },
     ) { padding ->
+        if (isWideLayout) {
+            WideRemoteBody(
+                uiModel = uiModel,
+                showReadoutInLeftPane = showReadoutInLeftPane,
+                onRequestToken = onRequestToken,
+                onToggleArm = onToggleArm,
+                onOpenReference = onOpenReference,
+                onCenter = onCenter,
+                onSpeedChange = onSpeedChange,
+                onRecallPreset = onRecallPreset,
+                onEditPreset = onEditPreset,
+                onStop = onStop,
+                onJog = onJog,
+                onNudge = onNudge,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            )
+        } else {
+            CompactRemoteBody(
+                uiModel = uiModel,
+                onRequestToken = onRequestToken,
+                onToggleArm = onToggleArm,
+                onOpenReference = onOpenReference,
+                onCenter = onCenter,
+                onSpeedChange = onSpeedChange,
+                onRecallPreset = onRecallPreset,
+                onEditPreset = onEditPreset,
+                onJog = onJog,
+                onNudge = onNudge,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactRemoteBody(
+    uiModel: RemoteUiModel,
+    onRequestToken: () -> Unit,
+    onToggleArm: (Boolean) -> Unit,
+    onOpenReference: () -> Unit,
+    onCenter: () -> Unit,
+    onSpeedChange: (Double) -> Unit,
+    onRecallPreset: (Int) -> Unit,
+    onEditPreset: (Int) -> Unit,
+    onJog: (JogVector) -> Unit,
+    onNudge: (JogVector) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (uiModel.showUnauthorizedBanner) {
+            UnauthorizedCard(onRequestToken = onRequestToken)
+        }
+        StatusRow(state = uiModel.statusRow)
+        ReadoutCard(state = uiModel.readout)
+        JogPad(
+            enabled = uiModel.jogPad.canJog,
+            disabledHint = uiModel.jogPad.jogHint,
+            onJog = onJog,
+            onNudge = onNudge,
+            modifier = Modifier
+                .widthIn(max = MAX_JOG_PAD_SIZE)
+                .fillMaxWidth(),
+        )
+        ControlsCard(
+            state = uiModel.controls,
+            onToggleArm = onToggleArm,
+            onOpenReference = onOpenReference,
+            onCenter = onCenter,
+            onSpeedChange = onSpeedChange,
+        )
+        PresetsCard(
+            state = uiModel.presets,
+            onRecall = onRecallPreset,
+            onEdit = onEditPreset,
+        )
+    }
+}
+
+@Composable
+private fun WideRemoteBody(
+    uiModel: RemoteUiModel,
+    showReadoutInLeftPane: Boolean,
+    onRequestToken: () -> Unit,
+    onToggleArm: (Boolean) -> Unit,
+    onOpenReference: () -> Unit,
+    onCenter: () -> Unit,
+    onSpeedChange: (Double) -> Unit,
+    onRecallPreset: (Int) -> Unit,
+    onEditPreset: (Int) -> Unit,
+    onStop: () -> Unit,
+    onJog: (JogVector) -> Unit,
+    onNudge: (JogVector) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
         Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+            modifier = Modifier
+                .weight(0.45f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (showReadoutInLeftPane) {
+                ReadoutCard(state = uiModel.readout)
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                JogPad(
+                    enabled = uiModel.jogPad.canJog,
+                    disabledHint = uiModel.jogPad.jogHint,
+                    onJog = onJog,
+                    onNudge = onNudge,
+                    modifier = Modifier.sizeIn(maxWidth = MAX_JOG_PAD_SIZE, maxHeight = MAX_JOG_PAD_SIZE),
+                )
+            }
+            StopButton(onStop = onStop, modifier = Modifier.padding(bottom = 4.dp))
+        }
+        Column(
+            modifier = Modifier
+                .weight(0.55f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (ui.link == Link.Unauthorized) {
-                SectionCard {
-                    Text("Wrong API token", style = MaterialTheme.typography.titleMedium)
-                    Text("The camera refused the stored token.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    GradientButton("Enter token", onClick = { vm.requestToken(connection.device) }, modifier = Modifier.fillMaxWidth())
-                }
+            if (uiModel.showUnauthorizedBanner) {
+                UnauthorizedCard(onRequestToken = onRequestToken)
             }
-            StatusRow(ui)
-            ReadoutCard(device)
-            JogPad(
-                enabled = canJog(ui),
-                disabledHint = jogHint(ui),
-                onJog = vm::jog,
-                onNudge = vm::nudge,
-                modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth(),
-            )
+            StatusRow(state = uiModel.statusRow)
+            if (!showReadoutInLeftPane) {
+                ReadoutCard(state = uiModel.readout)
+            }
             ControlsCard(
-                ui = ui,
-                onArm = { vm.send(if (device?.armed == true) Command.Disarm else Command.Arm) },
-                onReference = { dialog = "reference" },
-                onCenter = { vm.send(Command.Center) },
-                onSpeed = { vm.send(Command.Motion(it)) },
+                state = uiModel.controls,
+                onToggleArm = onToggleArm,
+                onOpenReference = onOpenReference,
+                onCenter = onCenter,
+                onSpeedChange = onSpeedChange,
             )
-            SectionCard {
-                Text("Presets", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-                Text(
-                    "Tap to recall · hold to save or clear",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                PresetGrid(
-                    presets = device?.presets.orEmpty(),
-                    onRecall = { slot ->
-                        if (device?.presets?.getOrNull(slot)?.valid == true) vm.send(Command.PresetMove(slot)) else presetSlot = slot
-                    },
-                    onEdit = { presetSlot = it },
-                )
+            PresetsCard(
+                state = uiModel.presets,
+                onRecall = onRecallPreset,
+                onEdit = onEditPreset,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteTopBar(
+    state: RemoteTopBarState,
+    onDisconnect: () -> Unit,
+) {
+    Column {
+        CenterAlignedTopAppBar(
+            title = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = state.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = state.subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            },
+            navigationIcon = {
+                IconButton(onClick = onDisconnect) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to cameras")
+                }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+        )
+        // Reserve constant height so toggling the indicator never shifts the JogPad underneath.
+        Box(Modifier.fillMaxWidth().height(PROGRESS_BAR_HEIGHT)) {
+            if (state.showProgress) {
+                LinearProgressIndicator(Modifier.fillMaxSize())
             }
         }
     }
-
-    if (dialog == "reference" && device != null) {
-        ReferenceDialog(
-            device = device,
-            onDismiss = { dialog = null },
-            onConfirm = { pan, tilt ->
-                dialog = null
-                vm.send(Command.Reference(pan, tilt))
-            },
-        )
-    }
-    presetSlot?.let { slot ->
-        if (device != null) {
-            PresetDialog(
-                slot = slot,
-                preset = device.presets.getOrNull(slot) ?: dev.camx.remote.protocol.Preset(),
-                canSave = device.referenced && !device.moving && !device.jogging,
-                onSave = { name -> presetSlot = null; vm.send(Command.PresetSave(slot, name)) },
-                onClear = { presetSlot = null; vm.send(Command.PresetClear(slot)) },
-                onDismiss = { presetSlot = null },
-            )
-        }
-    }
 }
 
-private fun linkLabel(link: Link) = when (link) {
-    Link.Connecting -> "Connecting"
-    Link.Online -> "Online"
-    Link.Offline -> "Offline"
-    Link.Unauthorized -> "Token refused"
-}
-
-private fun canJog(ui: SessionState) =
-    ui.link == Link.Online && ui.owned && ui.device?.let { it.armed && !it.stopped } == true
-
-private fun jogHint(ui: SessionState): String {
-    val d = ui.device ?: return when (ui.link) {
-        Link.Unauthorized -> "Enter the API token to connect"
-        Link.Offline -> "Camera offline"
-        else -> "Connecting…"
-    }
-    return when {
-        ui.link != Link.Online -> "Camera offline"
-        d.stopped && d.fault == "timing_fault" ->
-            "Timing fault: position lost.\nDisarm, turn the head to a known pose,\nthen set the reference."
-        d.stopped -> "STOP latched.\nDisarm, then set the reference."
-        !d.referenced -> "Set the reference to begin"
-        !d.armed -> "Arm the motors to move"
-        !ui.owned -> "Armed by another session.\nDisarm, then arm here."
-        else -> ""
+@Composable
+private fun UnauthorizedCard(
+    onRequestToken: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SectionCard(
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Assertive },
+    ) {
+        Text("Wrong API token", style = MaterialTheme.typography.titleMedium)
+        Text("The camera refused the stored token.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        GradientButton("Enter token", onClick = onRequestToken, modifier = Modifier.fillMaxWidth())
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StatusRow(ui: SessionState) {
-    val d = ui.device ?: return
+private fun StatusRow(
+    state: StatusRowState,
+    modifier: Modifier = Modifier,
+) {
+    if (state.isEmpty) return
     FlowRow(
-        Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        StatusPill(if (d.armed) "Armed" else "Released", if (d.armed) Tone.Good else Tone.Neutral)
-        StatusPill(if (d.referenced) "Referenced" else "No reference", if (d.referenced) Tone.Good else Tone.Warn)
-        when {
-            d.stopped -> StatusPill("STOP latched", Tone.Bad)
-            d.moving -> StatusPill(if (d.eta > 0.05) "Moving · ${"%.1f".format(d.eta)} s" else "Moving", Tone.Good)
-            else -> StatusPill("At rest", Tone.Neutral)
+        for (badge in state.badges) {
+            val pillModifier = if (badge.tone == Tone.Bad) {
+                Modifier.semantics { liveRegion = LiveRegionMode.Assertive }
+            } else {
+                Modifier
+            }
+            StatusPill(text = badge.text, tone = badge.tone, modifier = pillModifier)
         }
-        if (d.hasFault) StatusPill("Fault: ${d.fault.replace('_', ' ')}", Tone.Bad)
-        if (!d.storageOk) StatusPill("Storage error", Tone.Bad)
-        if (d.settingsDirty) StatusPill("Unsaved until release", Tone.Warn)
     }
 }
 
 @Composable
-private fun ReadoutCard(device: DeviceState?) {
-    SectionCard {
+private fun ReadoutCard(
+    state: ReadoutState,
+    modifier: Modifier = Modifier,
+) {
+    SectionCard(modifier) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            AngleDial("Pan", device?.pan?.degrees?.takeIf { device.referenced }, device?.pan?.minimum ?: -PAN_LIMIT, device?.pan?.maximum ?: PAN_LIMIT)
-            AngleDial("Tilt", device?.tilt?.degrees?.takeIf { device.referenced }, device?.tilt?.minimum ?: TILT_MIN, device?.tilt?.maximum ?: TILT_MAX)
+            AngleDial("Pan", state.panDegrees, state.panMin, state.panMax)
+            AngleDial("Tilt", state.tiltDegrees, state.tiltMin, state.tiltMax)
         }
         Text(
-            if (device?.referenced == true) "Open-loop estimate from the last reference."
-            else "Position unknown until referenced.",
+            text = state.footnote,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.align(Alignment.CenterHorizontally),
@@ -252,70 +488,105 @@ private fun ReadoutCard(device: DeviceState?) {
 
 @Composable
 private fun ControlsCard(
-    ui: SessionState,
-    onArm: () -> Unit,
-    onReference: () -> Unit,
+    state: ControlsState,
+    onToggleArm: (Boolean) -> Unit,
+    onOpenReference: () -> Unit,
     onCenter: () -> Unit,
-    onSpeed: (Double) -> Unit,
+    onSpeedChange: (Double) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val d = ui.device
-    val online = ui.link == Link.Online && d != null
-    SectionCard {
+    SectionCard(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (d?.armed == true) {
-                FilledTonalButton(onClick = onArm, enabled = online, modifier = Modifier.weight(1f).heightIn(min = 52.dp)) { Text("Disarm") }
+            if (state.armed) {
+                FilledTonalButton(
+                    onClick = { onToggleArm(true) },
+                    enabled = state.canDisarm,
+                    contentPadding = TightPadding,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp),
+                ) {
+                    Text("Disarm", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
             } else {
                 GradientButton(
-                    "Arm",
-                    onClick = onArm,
-                    enabled = online && d.referenced && !d.stopped,
+                    text = "Arm",
+                    onClick = { onToggleArm(false) },
+                    enabled = state.canArm,
                     modifier = Modifier.weight(1f),
                 )
             }
             OutlinedButton(
-                onClick = onReference,
-                enabled = online && d.armed != true,
+                onClick = onOpenReference,
+                enabled = state.canReference,
                 contentPadding = TightPadding,
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
-            ) { Text("Reference", maxLines = 1, softWrap = false) }
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp),
+            ) {
+                Text("Reference", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
             OutlinedButton(
                 onClick = onCenter,
-                enabled = online && ui.owned && d.armed && !d.moving && !d.stopped,
+                enabled = state.canCenter,
                 contentPadding = TightPadding,
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
-            ) { Text("Center", maxLines = 1, softWrap = false) }
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp),
+            ) {
+                Text("Center", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
         }
-        SpeedSlider(d?.motion?.speed ?: 1.0, d?.pan?.speed ?: 0.0, d?.tilt?.speed ?: 0.0, enabled = online, onSpeed = onSpeed)
+        if (state.supportsV11) {
+            SpeedSlider(state = state, onSpeedChange = onSpeedChange)
+        }
     }
 }
 
 @Composable
-private fun SpeedSlider(deviceSpeed: Double, panMax: Double, tiltMax: Double, enabled: Boolean, onSpeed: (Double) -> Unit) {
-    var dragging by remember { mutableStateOf(false) }
-    var value by remember { mutableFloatStateOf(deviceSpeed.toFloat()) }
-    LaunchedEffect(deviceSpeed) { if (!dragging) value = deviceSpeed.toFloat() }
-    val percent = (value * 100).roundToInt()
+private fun SpeedSlider(
+    state: ControlsState,
+    onSpeedChange: (Double) -> Unit,
+) {
+    val enabled = state.canAdjustSpeed
+    // Keying on enabled resets any in-flight drag when the link drops or disables without an effect.
+    var dragValue by remember(enabled) { mutableStateOf<Float?>(null) }
+    val activeValue = dragValue ?: state.speedScale.toFloat().coerceIn(SPEED_RANGE)
+    val percent = (activeValue * 100f).roundToInt()
+    val speedSummary = if (dragValue != null) {
+        formatFullPadSpeedSummary(state.panMaxSpeed, state.tiltMaxSpeed, activeValue.toDouble())
+    } else {
+        state.fullPadSpeedSummary
+    }
+
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Speed", style = MaterialTheme.typography.titleSmall)
-            Text("$percent %", style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.primary)
-        }
-        if (panMax > 0 && tiltMax > 0) {
             Text(
-                "Full pad: pan ${degPerSecond(panMax * value)} · tilt ${degPerSecond(tiltMax * value)}",
+                text = if (dragValue != null) "$percent %" else state.speedPercentLabel,
+                style = NumericTitleSmallStyle,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (speedSummary != null) {
+            Text(
+                text = speedSummary,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Slider(
-            value = value,
-            onValueChange = { dragging = true; value = it },
+            value = activeValue,
+            onValueChange = { if (enabled) dragValue = it },
             onValueChangeFinished = {
-                dragging = false
-                onSpeed(((value * 20).roundToInt() / 20.0).coerceIn(0.05, 1.0))
+                val committed = dragValue
+                dragValue = null
+                if (enabled && committed != null) {
+                    onSpeedChange(snapSpeedScale(committed))
+                }
             },
-            valueRange = 0.05f..1f,
-            steps = 18,
+            valueRange = SPEED_RANGE,
+            steps = SPEED_SLIDER_STEPS,
             enabled = enabled,
             modifier = Modifier.semantics {
                 contentDescription = "Motion speed"
@@ -325,11 +596,31 @@ private fun SpeedSlider(deviceSpeed: Double, panMax: Double, tiltMax: Double, en
     }
 }
 
-private fun degPerSecond(value: Double) = "${(value * 10).roundToInt() / 10.0}°/s"
+@Composable
+private fun PresetsCard(
+    state: PresetsUiState,
+    onRecall: (Int) -> Unit,
+    onEdit: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SectionCard(modifier) {
+        Text("Presets", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        Text(
+            text = state.subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        PresetGrid(
+            state = state,
+            supportsEdit = state.supportsV11,
+            onRecall = onRecall,
+            onEdit = onEdit,
+        )
+    }
+}
 
 @Composable
 private fun StopBar(onStop: () -> Unit) {
-    val haptics = LocalHapticFeedback.current
     Box(
         Modifier
             .fillMaxWidth()
@@ -337,21 +628,182 @@ private fun StopBar(onStop: () -> Unit) {
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 12.dp),
     ) {
-        Button(
-            onClick = {
-                haptics.performHapticFeedback(HapticFeedbackType.Reject)
-                onStop()
-            },
-            shape = CircleShape,
-            colors = ButtonDefaults.buttonColors(containerColor = StopRed, contentColor = Color.White),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 64.dp)
-                .semantics { contentDescription = "Emergency stop" },
-        ) {
-            Text("STOP", style = MaterialTheme.typography.titleLarge)
-        }
+        StopButton(onStop = onStop)
     }
 }
 
-private val TightPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+@Composable
+private fun StopButton(
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    Button(
+        onClick = {
+            haptics.performHapticFeedback(HapticFeedbackType.Reject)
+            onStop()
+        },
+        shape = CircleShape,
+        colors = ButtonDefaults.buttonColors(containerColor = StopRed, contentColor = Color.White),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .semantics { contentDescription = "Emergency stop" },
+    ) {
+        Text("STOP", style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+internal fun snapSpeedScale(raw: Float): Double {
+    if (!raw.isFinite()) return SPEED_SCALE_MAX
+    val quantized = (raw.toDouble() * SPEED_STEPS_PER_UNIT).roundToInt().toDouble() / SPEED_STEPS_PER_UNIT
+    return quantized.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX)
+}
+
+private fun formatFullPadSpeedSummary(panMax: Double, tiltMax: Double, scale: Double): String? {
+    if (panMax <= 0.0 || tiltMax <= 0.0) return null
+    return "Full pad: pan ${formatDegPerSecond(panMax * scale)} · tilt ${formatDegPerSecond(tiltMax * scale)}"
+}
+
+private val PreviewDevice = FoundDevice(
+    key = "a1b2c30de5f6",
+    name = "camx-studio",
+    host = "192.168.1.40",
+    port = DEFAULT_HTTP_PORT,
+    firmware = "camx-mini-1.3.0",
+    lastSeenMs = 1_000L,
+)
+
+private fun previewDeviceState(
+    armed: Boolean,
+    referenced: Boolean,
+    stopped: Boolean = false,
+    fault: String = "ok",
+): DeviceState = DeviceState(
+    apiMinor = 1,
+    epoch = 10L,
+    seq = 4L,
+    armed = armed,
+    referenced = referenced,
+    stopped = stopped,
+    moving = false,
+    fault = fault,
+    motion = MotionScales(speed = 0.75),
+    axes = listOf(
+        Axis(degrees = 24.5, minimum = -170.0, maximum = 170.0, speed = 60.0),
+        Axis(degrees = -8.0, minimum = -30.0, maximum = 50.0, speed = 40.0),
+    ),
+    presets = listOf(
+        Preset(valid = true, pan = 0.0, tilt = 0.0, name = "Center"),
+        Preset(valid = true, pan = -45.0, tilt = 10.0, name = "Desk"),
+        Preset(valid = true, pan = 90.0, tilt = -5.0, name = "Board"),
+    ),
+)
+
+@Composable
+private fun RemotePreviewHost(
+    darkTheme: Boolean,
+    sessionState: SessionState,
+) {
+    val model = remember(sessionState) { toRemoteUiModel(PreviewDevice, sessionState) }
+    CamxTheme(darkTheme = darkTheme) {
+        RemoteContent(
+            uiModel = model,
+            snackbarHostState = remember { SnackbarHostState() },
+            onDisconnect = {},
+            onRequestToken = {},
+            onToggleArm = {},
+            onOpenReference = {},
+            onCenter = {},
+            onSpeedChange = {},
+            onRecallPreset = {},
+            onEditPreset = {},
+            onStop = {},
+            onJog = {},
+            onNudge = {},
+        )
+    }
+}
+
+@Preview(name = "Remote Armed Light", showBackground = true)
+@Composable
+private fun RemoteArmedLightPreview() {
+    RemotePreviewHost(
+        darkTheme = false,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true),
+        ),
+    )
+}
+
+@Preview(name = "Remote Armed Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun RemoteArmedDarkPreview() {
+    RemotePreviewHost(
+        darkTheme = true,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true),
+        ),
+    )
+}
+
+@Preview(name = "Remote STOP Latched Light", showBackground = true)
+@Composable
+private fun RemoteStoppedLightPreview() {
+    RemotePreviewHost(
+        darkTheme = false,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true, stopped = true, fault = "timing_fault"),
+        ),
+    )
+}
+
+@Preview(name = "Remote STOP Latched Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun RemoteStoppedDarkPreview() {
+    RemotePreviewHost(
+        darkTheme = true,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true, stopped = true, fault = "timing_fault"),
+        ),
+    )
+}
+
+@Preview(name = "Remote Unauthorized Light", showBackground = true)
+@Composable
+private fun RemoteUnauthorizedLightPreview() {
+    RemotePreviewHost(
+        darkTheme = false,
+        sessionState = SessionState(link = Link.Unauthorized),
+    )
+}
+
+@Preview(name = "Remote Unauthorized Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun RemoteUnauthorizedDarkPreview() {
+    RemotePreviewHost(
+        darkTheme = true,
+        sessionState = SessionState(link = Link.Unauthorized),
+    )
+}
+
+@Preview(name = "Remote Wide Landscape", showBackground = true, widthDp = 840, heightDp = 420)
+@Composable
+private fun RemoteWideLandscapePreview() {
+    RemotePreviewHost(
+        darkTheme = true,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = true,
+            device = previewDeviceState(armed = true, referenced = true),
+        ),
+    )
+}

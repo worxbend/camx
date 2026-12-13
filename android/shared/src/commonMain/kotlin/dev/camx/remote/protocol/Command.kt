@@ -1,11 +1,15 @@
 package dev.camx.remote.protocol
 
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 const val PRESET_SLOTS = 8
 const val PRESET_NAME_MAX = 16
 const val MAX_SEQ = 4_294_967_295L
+const val SPEED_SCALE_MIN = 0.05
+const val SPEED_SCALE_MAX = 1.0
+const val SPEED_SCALE_STEP = 0.05
 
 /**
  * Commands the remote sends. Encoding is one flat JSON object with plain numbers,
@@ -19,7 +23,11 @@ sealed class Command(val op: String) {
     data object Heartbeat : Command("heartbeat")
     data object Arm : Command("arm")
     data object Disarm : Command("disarm")
-    data class Reference(val pan: Double, val tilt: Double) : Command("reference")
+    data class Reference(val pan: Double, val tilt: Double) : Command("reference") {
+        init {
+            require(pan.isFinite() && tilt.isFinite()) { "reference angles must be finite" }
+        }
+    }
     data class Jog(val vector: JogVector) : Command("jog") {
         override val needsOwnership = true
     }
@@ -27,7 +35,11 @@ sealed class Command(val op: String) {
         override val needsOwnership = true
     }
     data class Motion(val speed: Double) : Command("motion") {
-        init { require(speed in 0.05..1.0) { "speed scale must be 0.05..1" } }
+        init {
+            require(speed.isFinite() && speed in SPEED_SCALE_MIN..SPEED_SCALE_MAX) {
+                "speed scale must be $SPEED_SCALE_MIN..$SPEED_SCALE_MAX"
+            }
+        }
     }
     data class PresetMove(val slot: Int) : Command("preset_move") {
         init { requireSlot(slot) }
@@ -43,28 +55,42 @@ sealed class Command(val op: String) {
         init { requireSlot(slot) }
     }
 
-    private fun fields(): List<Pair<String, JsonPrimitive>> = when (this) {
-        is Reference -> listOf("pan" to JsonPrimitive(pan), "tilt" to JsonPrimitive(tilt))
-        is Jog -> listOf("pan" to JsonPrimitive(vector.pan), "tilt" to JsonPrimitive(vector.tilt))
-        is Motion -> listOf("speed" to JsonPrimitive(speed))
-        is PresetMove -> listOf("slot" to JsonPrimitive(slot))
-        is PresetSave -> listOf("slot" to JsonPrimitive(slot), "name" to JsonPrimitive(name))
-        is PresetClear -> listOf("slot" to JsonPrimitive(slot))
-        Stop, Heartbeat, Arm, Disarm, Center -> emptyList()
+    private fun JsonObjectBuilder.writeFields() {
+        when (this@Command) {
+            is Reference -> {
+                put("pan", pan)
+                put("tilt", tilt)
+            }
+            is Jog -> {
+                put("pan", vector.pan)
+                put("tilt", vector.tilt)
+            }
+            is Motion -> put("speed", speed)
+            is PresetMove -> put("slot", slot)
+            is PresetSave -> {
+                put("slot", slot)
+                put("name", name)
+            }
+            is PresetClear -> put("slot", slot)
+            Stop, Heartbeat, Arm, Disarm, Center -> Unit
+        }
     }
 
     /** STOP carries no session fields; every other command needs [epoch] and [seq]. */
     fun encode(epoch: Long?, seq: Long?): String {
-        val session = if (this is Stop) {
-            emptyList()
-        } else {
-            requireNotNull(epoch) { "$op needs epoch" }
-            requireNotNull(seq) { "$op needs seq" }
-            require(seq in 1..MAX_SEQ) { "seq out of range" }
-            listOf("epoch" to JsonPrimitive(epoch), "seq" to JsonPrimitive(seq))
+        if (this is Stop) {
+            return buildJsonObject { put("op", op) }.toString()
         }
-        return JsonObject(linkedMapOf("op" to JsonPrimitive(op), *session.toTypedArray(), *fields().toTypedArray()))
-            .toString()
+        val sessionEpoch = requireNotNull(epoch) { "$op needs epoch" }
+        val sessionSeq = requireNotNull(seq) { "$op needs seq" }
+        require(sessionEpoch in 0L..MAX_SEQ) { "epoch out of range" }
+        require(sessionSeq in 1L..MAX_SEQ) { "seq out of range" }
+        return buildJsonObject {
+            put("op", op)
+            put("epoch", sessionEpoch)
+            put("seq", sessionSeq)
+            writeFields()
+        }.toString()
     }
 }
 

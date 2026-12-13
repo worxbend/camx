@@ -16,7 +16,11 @@ kotlin {
     }
     // Plain JVM target so the protocol tests run fast without Android.
     jvm {
-        compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+            // Keep JVM stdlib resolution at JDK 17 so newer host JDK APIs cannot leak into Android API 26 code.
+            freeCompilerArgs.add("-Xjdk-release=17")
+        }
     }
 
     sourceSets {

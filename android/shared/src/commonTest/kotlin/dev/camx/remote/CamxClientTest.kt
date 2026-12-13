@@ -1,0 +1,268 @@
+package dev.camx.remote
+
+import dev.camx.remote.client.API_TOKEN_MAX_BYTES
+import dev.camx.remote.client.CamxClient
+import dev.camx.remote.client.FailureKind
+import dev.camx.remote.client.MAX_RESPONSE_BYTES
+import dev.camx.remote.client.Reply
+import dev.camx.remote.client.camxDefaults
+import dev.camx.remote.protocol.FirmwareCode
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngineBase
+import io.ktor.client.engine.HttpClientEngineCapability
+import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.network.sockets.SocketTimeoutException
+import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.client.plugins.HttpTimeoutCapability
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
+import io.ktor.http.ContentType
+import io.ktor.http.HeadersBuilder
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpProtocolVersion
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
+import io.ktor.util.date.GMTDate
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+class CamxClientTest {
+    private val validToken = "camx_secret_token_42"
+
+    private fun validStateJson(result: String = "ok"): String =
+        """{"api":1,"api_minor":1,"result":"$result","epoch":42,"seq":3,"armed":false,"referenced":true,"stopped":false,"moving":false,"axes":[{"degrees":0,"minimum":-170,"maximum":170},{"degrees":0,"minimum":-30,"maximum":50}]}"""
+
+    private fun responseOf(
+        status: HttpStatusCode,
+        body: String = "",
+        includeContentLength: Boolean = true,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): (HttpRequestData) -> HttpResponseData = { request ->
+        val bytes = body.encodeToByteArray()
+        val headers = HeadersBuilder().apply {
+            append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            if (includeContentLength) {
+                append(HttpHeaders.ContentLength, bytes.size.toString())
+            }
+            for ((k, v) in extraHeaders) append(k, v)
+        }.build()
+        HttpResponseData(
+            statusCode = status,
+            requestTime = GMTDate.START,
+            headers = headers,
+            version = HttpProtocolVersion.HTTP_1_1,
+            body = ByteReadChannel(bytes),
+            callContext = request.executionContext,
+        )
+    }
+
+    private fun withFakeClient(
+        baseUrl: String = "http://192.168.1.40",
+        token: String = validToken,
+        handler: suspend (HttpRequestData) -> HttpResponseData,
+        block: suspend (CamxClient, List<HttpRequestData>) -> Unit,
+    ) = runTest {
+        val recorded = mutableListOf<HttpRequestData>()
+        val engine = FakeHttpEngine { request ->
+            recorded += request
+            handler(request)
+        }
+        HttpClient(engine) { camxDefaults() }.use { http ->
+            block(CamxClient(http, baseUrl, token), recorded)
+        }
+    }
+
+    @Test
+    fun http200MapsOkAsAcceptedAndNonOkAsNotAccepted() = withFakeClient(
+        handler = { request ->
+            val result = if (request.method == HttpMethod.Get) "ok" else "busy"
+            responseOf(HttpStatusCode.OK, validStateJson(result))(request)
+        },
+    ) { client, _ ->
+        val getReply = assertIs<Reply.State>(client.readState())
+        assertEquals(200, getReply.httpStatus)
+        assertTrue(getReply.accepted)
+        assertEquals(FirmwareCode.Ok, getReply.state.resultCode)
+
+        val postReply = assertIs<Reply.State>(client.command("""{"op":"arm","epoch":42,"seq":4}"""))
+        assertEquals(200, postReply.httpStatus)
+        assertFalse(postReply.accepted)
+        assertEquals(FirmwareCode.Busy, postReply.state.resultCode)
+    }
+
+    @Test
+    fun http400And409ParseValidStateAndRejectBareErrorJson() = runTest {
+        for ((status, code) in listOf(HttpStatusCode.BadRequest to "range", HttpStatusCode.Conflict to "busy")) {
+            val validEngine = FakeHttpEngine(responseOf(status, validStateJson(code)))
+            HttpClient(validEngine) { camxDefaults() }.use { http ->
+                val reply = assertIs<Reply.State>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+                assertEquals(status.value, reply.httpStatus)
+                assertFalse(reply.accepted)
+                assertEquals(code, reply.state.result)
+            }
+
+            val bareEngine = FakeHttpEngine(responseOf(status, """{"error":"$code"}"""))
+            HttpClient(bareEngine) { camxDefaults() }.use { http ->
+                val reply = assertIs<Reply.Failed>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+                assertEquals(FailureKind.InvalidPayload, reply.kind)
+                assertEquals("Unexpected reply (HTTP ${status.value})", reply.reason)
+            }
+        }
+    }
+
+    @Test
+    fun http401MapsToUnauthorized() = withFakeClient(
+        handler = responseOf(HttpStatusCode.Unauthorized, """{"error":"unauthorized"}"""),
+    ) { client, _ ->
+        assertEquals(Reply.Unauthorized, client.readState())
+        assertEquals(Reply.Unauthorized, client.command("""{"op":"stop"}"""))
+    }
+
+    @Test
+    fun http404And500And302MapToUnexpectedStatus() = runTest {
+        for (status in listOf(HttpStatusCode.NotFound, HttpStatusCode.InternalServerError, HttpStatusCode.Found)) {
+            val extra = if (status == HttpStatusCode.Found) mapOf(HttpHeaders.Location to "http://evil.example/steal") else emptyMap()
+            val engine = FakeHttpEngine(responseOf(status, "body", extraHeaders = extra))
+            HttpClient(engine) { camxDefaults() }.use { http ->
+                val reply = assertIs<Reply.Failed>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+                assertEquals(FailureKind.UnexpectedStatus, reply.kind)
+                assertEquals("Unexpected reply (HTTP ${status.value})", reply.reason)
+            }
+        }
+    }
+
+    @Test
+    fun malformedJsonAndOversizedResponsesMapToInvalidPayload() = runTest {
+        val malformedEngine = FakeHttpEngine(responseOf(HttpStatusCode.OK, "{broken"))
+        HttpClient(malformedEngine) { camxDefaults() }.use { http ->
+            val reply = assertIs<Reply.Failed>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+            assertEquals(FailureKind.InvalidPayload, reply.kind)
+            assertEquals("Unexpected reply (HTTP 200)", reply.reason)
+        }
+
+        val base = validStateJson()
+        val exactLimit = base + " ".repeat(MAX_RESPONSE_BYTES - base.length)
+        assertEquals(MAX_RESPONSE_BYTES, exactLimit.encodeToByteArray().size)
+        val exactEngine = FakeHttpEngine(responseOf(HttpStatusCode.OK, exactLimit))
+        HttpClient(exactEngine) { camxDefaults() }.use { http ->
+            assertTrue(assertIs<Reply.State>(CamxClient(http, "http://10.0.0.5", validToken).readState()).accepted)
+        }
+
+        val overLimit = exactLimit + " "
+        for (withLength in listOf(true, false)) {
+            val oversizedEngine = FakeHttpEngine(responseOf(HttpStatusCode.OK, overLimit, includeContentLength = withLength))
+            HttpClient(oversizedEngine) { camxDefaults() }.use { http ->
+                val reply = assertIs<Reply.Failed>(CamxClient(http, "http://10.0.0.5", validToken).readState())
+                assertEquals(FailureKind.InvalidPayload, reply.kind)
+                assertEquals("Response too large", reply.reason)
+            }
+        }
+    }
+
+    @Test
+    fun invalidOrCrlfTokensReturnUnauthorizedWithoutCallingEngineOrLeakingToken() = runTest {
+        val badTokens = listOf(
+            "",
+            "has space",
+            "secret\r\nX-Injected: yes",
+            "secret\nline",
+            "x".repeat(API_TOKEN_MAX_BYTES + 1),
+        )
+        for (bad in badTokens) {
+            var engineCalls = 0
+            val engine = FakeHttpEngine { request ->
+                engineCalls++
+                responseOf(HttpStatusCode.OK, validStateJson())(request)
+            }
+            HttpClient(engine) { camxDefaults() }.use { http ->
+                val client = CamxClient(http, "http://10.0.0.5", bad)
+                assertEquals(Reply.Unauthorized, client.readState())
+                assertEquals(Reply.Unauthorized, client.command("""{"op":"stop"}"""))
+                assertEquals(0, engineCalls, "invalid token must never hit engine")
+            }
+        }
+    }
+
+    @Test
+    fun timeoutExceptionsMapToReplyTimeout() = runTest {
+        val timeouts = listOf<() -> Throwable>(
+            { HttpRequestTimeoutException("http://10.0.0.5/api/state", 2_000L) },
+            { ConnectTimeoutException("http://10.0.0.5/api/state", null) },
+            { SocketTimeoutException("socket timed out") },
+        )
+        for (createTimeout in timeouts) {
+            val engine = FakeHttpEngine { throw createTimeout() }
+            HttpClient(engine) { camxDefaults() }.use { http ->
+                assertEquals(Reply.Timeout, CamxClient(http, "http://10.0.0.5", validToken).readState())
+                assertEquals(Reply.Timeout, CamxClient(http, "http://10.0.0.5", validToken).command("""{"op":"stop"}"""))
+            }
+        }
+    }
+
+    @Test
+    fun genericNetworkExceptionIsSanitizedWithoutTokenLeak() = withFakeClient(
+        handler = { throw IllegalStateException("Connection failed with Authorization: Bearer $validToken") },
+    ) { client, _ ->
+        val reply = assertIs<Reply.Failed>(client.readState())
+        assertEquals(FailureKind.Network, reply.kind)
+        assertEquals("Network error", reply.reason)
+        assertFalse(reply.reason.contains(validToken))
+    }
+
+    @Test
+    fun cancellationExceptionPropagatesWithoutBeingSwallowed() = withFakeClient(
+        handler = { throw CancellationException("caller cancelled") },
+    ) { client, _ ->
+        assertFailsWith<CancellationException> { client.readState() }
+        assertFailsWith<CancellationException> { client.command("""{"op":"stop"}""") }
+    }
+
+    @Test
+    fun normalizesTrailingSlashesAndSetsAuthAndConnectionCloseOnGetAndPost() = withFakeClient(
+        baseUrl = "http://192.168.1.40///",
+        handler = responseOf(HttpStatusCode.OK, validStateJson()),
+    ) { client, recorded ->
+        val body = """{"op":"heartbeat","epoch":42,"seq":4}"""
+        assertIs<Reply.State>(client.readState())
+        assertIs<Reply.State>(client.command(body))
+
+        assertEquals(2, recorded.size)
+        val getReq = recorded[0]
+        assertEquals(HttpMethod.Get, getReq.method)
+        assertEquals("http://192.168.1.40/api/state", getReq.url.toString())
+        assertEquals("Bearer $validToken", getReq.headers[HttpHeaders.Authorization])
+        assertEquals("close", getReq.headers[HttpHeaders.Connection])
+
+        val postReq = recorded[1]
+        assertEquals(HttpMethod.Post, postReq.method)
+        assertEquals("http://192.168.1.40/api/command", postReq.url.toString())
+        assertEquals("Bearer $validToken", postReq.headers[HttpHeaders.Authorization])
+        assertEquals("close", postReq.headers[HttpHeaders.Connection])
+        val content = assertIs<TextContent>(postReq.body)
+        assertEquals(ContentType.Application.Json, content.contentType)
+        assertEquals(body, content.text)
+    }
+}
+
+private class FakeHttpEngine(
+    private val handler: suspend (HttpRequestData) -> HttpResponseData,
+) : HttpClientEngineBase("camx-fake-engine") {
+    override val config: HttpClientEngineConfig = HttpClientEngineConfig()
+    override val dispatcher: CoroutineDispatcher = Dispatchers.Unconfined
+    override val supportedCapabilities: Set<HttpClientEngineCapability<*>> = setOf(HttpTimeoutCapability)
+
+    @InternalAPI
+    override suspend fun execute(data: HttpRequestData): HttpResponseData = handler(data)
+}

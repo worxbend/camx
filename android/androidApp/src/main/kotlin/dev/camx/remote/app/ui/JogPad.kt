@@ -1,46 +1,66 @@
 package dev.camx.remote.app.ui
 
+import android.content.res.Configuration
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateOffsetAsState
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.camx.remote.protocol.JOG_DEFAULT_DEAD_ZONE
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.shapeJog
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
 private const val NUDGE = 0.3
+private const val KNOB_TRAVEL_RATIO = 0.72f
+private const val KNOB_RADIUS_RATIO = 0.24f
+private val KnobSpring = spring<Offset>(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow)
+private val CardinalDirections = listOf(
+    Offset(0f, -1f),
+    Offset(0f, 1f),
+    Offset(-1f, 0f),
+    Offset(1f, 0f),
+)
 
 /**
  * Circular jog pad. Drag maps to a normalized pan/tilt vector (x right = +pan, up = +tilt)
@@ -56,19 +76,24 @@ fun JogPad(
 ) {
     val haptics = LocalHapticFeedback.current
     val jog by rememberUpdatedState(onJog)
-    var knob by remember { mutableStateOf(Offset.Zero) }
-    var dragging by remember { mutableStateOf(false) }
-    val shown by animateOffsetAsState(
-        targetValue = knob,
-        animationSpec = if (dragging) snap() else spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow),
-        label = "knob",
-    )
+    val knob = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val animationScope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
+    val surfaceHigh = scheme.surfaceContainerHighest
+    val surfaceLow = scheme.surfaceContainerLow
+    val ringColor = scheme.outlineVariant
+    val tickColor = scheme.outline
+
+    LaunchedEffect(enabled) {
+        if (!enabled && knob.value != Offset.Zero) {
+            knob.animateTo(Offset.Zero, KnobSpring)
+        }
+    }
 
     Box(
         modifier
             .aspectRatio(1f)
-            .semantics {
+            .semantics(mergeDescendants = true) {
                 contentDescription = "Jog pad"
                 stateDescription = if (enabled) "Drag to move pan and tilt. Release to brake." else disabledHint
                 if (enabled) {
@@ -78,26 +103,30 @@ fun JogPad(
                         CustomAccessibilityAction("Nudge up") { onNudge(JogVector(0.0, NUDGE)); true },
                         CustomAccessibilityAction("Nudge down") { onNudge(JogVector(0.0, -NUDGE)); true },
                     )
+                } else {
+                    disabled()
                 }
             }
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    val radius = size.width / 2f
-                    val center = Offset(radius, size.height / 2f)
+                    val radius = minOf(size.width, size.height) / 2f
+                    if (radius <= 0f) return@awaitEachGesture
+                    val center = Offset(size.width / 2f, size.height / 2f)
                     var engaged = false
                     fun follow(position: Offset) {
                         var unit = (position - center) / radius
                         val length = hypot(unit.x, unit.y)
                         if (length > 1f) unit /= length
-                        knob = unit
+                        animationScope.launch { knob.snapTo(unit) }
                         val vector = shapeJog(unit.x.toDouble(), -unit.y.toDouble())
-                        if (!vector.isZero && !engaged) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                        if (!vector.isZero && !engaged) {
+                            haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                        }
                         engaged = !vector.isZero
                         jog(vector)
                     }
-                    dragging = true
                     try {
                         down.consume()
                         follow(down.position)
@@ -108,39 +137,72 @@ fun JogPad(
                             follow(change.position)
                         }
                     } finally {
-                        // Lift, cancel or recomposition: always brake.
-                        dragging = false
-                        knob = Offset.Zero
+                        // Lift, cancel, or disable: always brake and spring the knob back.
+                        animationScope.launch { knob.animateTo(Offset.Zero, KnobSpring) }
                         jog(JogVector.Zero)
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.fillMaxSize().alpha(if (enabled) 1f else 0.45f)) {
-            val r = size.minDimension / 2
-            drawCircle(Brush.radialGradient(listOf(scheme.surfaceContainerHighest, scheme.surfaceContainerLow), radius = r))
-            drawCircle(scheme.outlineVariant, radius = r - 1.dp.toPx(), style = Stroke(1.5.dp.toPx()))
-            drawCircle(scheme.outlineVariant, radius = r * 0.15f, style = Stroke(1.dp.toPx()))
-            val tick = r * 0.08f
-            for ((dx, dy) in listOf(0f to -1f, 0f to 1f, -1f to 0f, 1f to 0f)) {
-                drawLine(
-                    scheme.outline,
-                    start = center + Offset(dx, dy) * (r - tick * 2.2f),
-                    end = center + Offset(dx, dy) * (r - tick),
-                    strokeWidth = 2.dp.toPx(),
-                )
-            }
-            val knobCenter = center + shown * (r * 0.72f)
-            val knobR = r * 0.24f
-            drawCircle(Color.Black.copy(alpha = 0.18f), radius = knobR, center = knobCenter + Offset(0f, 4.dp.toPx()))
-            drawCircle(
-                Brush.linearGradient(listOf(Champagne, Bronze), start = knobCenter - Offset(knobR, knobR), end = knobCenter + Offset(knobR, knobR)),
-                radius = knobR,
-                center = knobCenter,
-            )
-            drawCircle(Color.White.copy(alpha = 0.25f), radius = knobR * 0.55f, center = knobCenter, style = Stroke(1.dp.toPx()))
-        }
+        Spacer(
+            Modifier
+                .fillMaxSize()
+                .alpha(if (enabled) 1f else DISABLED_ALPHA)
+                .drawWithCache {
+                    val r = size.minDimension / 2f
+                    if (r <= 0f) return@drawWithCache onDrawBehind {}
+                    val centerOffset = Offset(size.width / 2f, size.height / 2f)
+                    val baseBrush = Brush.radialGradient(
+                        colors = listOf(surfaceHigh, surfaceLow),
+                        center = centerOffset,
+                        radius = r,
+                    )
+                    val outerRadius = (r - 1.dp.toPx()).coerceAtLeast(0f)
+                    val outerStroke = Stroke(1.5.dp.toPx())
+                    val deadZoneRadius = r * JOG_DEFAULT_DEAD_ZONE.toFloat()
+                    val deadZoneStroke = Stroke(1.dp.toPx())
+                    val tick = r * 0.08f
+                    val tickStrokeWidth = 2.dp.toPx()
+                    val cardinalTicks = CardinalDirections.map { direction ->
+                        val start = centerOffset + direction * (r - tick * 2.2f)
+                        val end = centerOffset + direction * (r - tick)
+                        start to end
+                    }
+                    val knobTravel = r * KNOB_TRAVEL_RATIO
+                    val knobRadius = r * KNOB_RADIUS_RATIO
+                    val shadowOffset = Offset(0f, 4.dp.toPx())
+                    val shadowColor = Color.Black.copy(alpha = 0.18f)
+                    val highlightColor = Color.White.copy(alpha = 0.25f)
+                    val highlightRadius = knobRadius * 0.55f
+                    val highlightStroke = Stroke(1.dp.toPx())
+                    val knobBrush = Brush.linearGradient(
+                        colors = listOf(Champagne, Bronze),
+                        start = Offset(-knobRadius, -knobRadius),
+                        end = Offset(knobRadius, knobRadius),
+                    )
+
+                    onDrawBehind {
+                        drawCircle(brush = baseBrush, radius = r, center = centerOffset)
+                        drawCircle(color = ringColor, radius = outerRadius, center = centerOffset, style = outerStroke)
+                        drawCircle(color = ringColor, radius = deadZoneRadius, center = centerOffset, style = deadZoneStroke)
+                        for ((start, end) in cardinalTicks) {
+                            drawLine(color = tickColor, start = start, end = end, strokeWidth = tickStrokeWidth)
+                        }
+                        val knobCenter = centerOffset + knob.value * knobTravel
+                        translate(left = knobCenter.x, top = knobCenter.y) {
+                            drawCircle(color = shadowColor, radius = knobRadius, center = shadowOffset)
+                            drawCircle(brush = knobBrush, radius = knobRadius, center = Offset.Zero)
+                            drawCircle(
+                                color = highlightColor,
+                                radius = highlightRadius,
+                                center = Offset.Zero,
+                                style = highlightStroke,
+                            )
+                        }
+                    }
+                },
+        )
         if (!enabled) {
             Text(
                 disabledHint,
@@ -150,6 +212,35 @@ fun JogPad(
                 // Sits below the knob so the two never overlap.
                 modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 32.dp, vertical = 36.dp),
             )
+        }
+    }
+}
+
+@Preview(name = "JogPad Light", showBackground = true)
+@Preview(name = "JogPad Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun JogPadPreview() {
+    CamxTheme {
+        Surface {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                JogPad(
+                    enabled = true,
+                    disabledHint = "",
+                    onJog = {},
+                    onNudge = {},
+                    modifier = Modifier.size(180.dp),
+                )
+                JogPad(
+                    enabled = false,
+                    disabledHint = "Arm the motors to move",
+                    onJog = {},
+                    onNudge = {},
+                    modifier = Modifier.size(180.dp),
+                )
+            }
         }
     }
 }

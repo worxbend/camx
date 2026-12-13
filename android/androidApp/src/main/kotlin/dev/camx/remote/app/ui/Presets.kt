@@ -1,35 +1,55 @@
 package dev.camx.remote.app.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.Preset
 
-/** 4 × 2 grid. Tap recalls a preset; long-press saves or clears it. */
+private const val PRESET_COLUMNS = 4
+private val PRESET_ROWS: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS)
+private val EMPTY_PRESET = Preset()
+
+/** 4 × 2 grid. Tap recalls a saved preset (or opens save on v1.1+); long-press edits on v1.1+. */
 @Composable
-fun PresetGrid(presets: List<Preset>, onRecall: (Int) -> Unit, onEdit: (Int) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (row in 0 until PRESET_SLOTS / 4) {
+fun PresetGrid(
+    state: PresetsUiState,
+    supportsEdit: Boolean,
+    onRecall: (Int) -> Unit,
+    onEdit: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        for (rowSlots in PRESET_ROWS) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                for (column in 0 until 4) {
-                    val slot = row * 4 + column
-                    PresetTile(slot, presets.getOrNull(slot) ?: Preset(), { onRecall(slot) }, { onEdit(slot) }, Modifier.weight(1f))
+                for (slot in rowSlots) {
+                    PresetTile(
+                        slot = slot,
+                        preset = state.items.getOrNull(slot) ?: EMPTY_PRESET,
+                        supportsEdit = supportsEdit,
+                        onRecall = onRecall,
+                        onEdit = onEdit,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -38,21 +58,38 @@ fun PresetGrid(presets: List<Preset>, onRecall: (Int) -> Unit, onEdit: (Int) -> 
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PresetTile(slot: Int, preset: Preset, onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier) {
+private fun PresetTile(
+    slot: Int,
+    preset: Preset,
+    supportsEdit: Boolean,
+    onRecall: (Int) -> Unit,
+    onEdit: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val scheme = MaterialTheme.colorScheme
     val title = preset.name.ifEmpty { if (preset.valid) "Preset ${slot + 1}" else "Empty" }
     val detail = if (preset.valid) "${formatDegrees(preset.pan, 0)} ${formatDegrees(preset.tilt, 0)}" else " "
+    val containerColor = if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh
+    val titleColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurface
+    val metaColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurfaceVariant
+    val interactive = preset.valid || supportsEdit
+
     Column(
         modifier
-            .aspectRatio(0.95f)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 76.dp)
             .clip(MaterialTheme.shapes.large)
-            .background(if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh)
+            .background(containerColor)
             .combinedClickable(
+                enabled = interactive,
                 role = Role.Button,
-                onClickLabel = if (preset.valid) "Move to preset" else null,
-                onLongClickLabel = "Save or clear preset",
-                onClick = onClick,
-                onLongClick = onLongClick,
+                onClickLabel = if (preset.valid) "Move to preset" else if (supportsEdit) "Save preset" else null,
+                onLongClickLabel = if (supportsEdit) "Save or clear preset" else null,
+                onClick = { if (preset.valid) onRecall(slot) else if (supportsEdit) onEdit(slot) },
+                onLongClick = if (supportsEdit) {
+                    { onEdit(slot) }
+                } else {
+                    null
+                },
             )
             .clearAndSetSemantics {
                 contentDescription = if (preset.valid) {
@@ -64,15 +101,52 @@ private fun PresetTile(slot: Int, preset: Preset, onClick: () -> Unit, onLongCli
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text("${slot + 1}", style = MaterialTheme.typography.labelLarge, color = scheme.primary)
+        Text("${slot + 1}", style = MaterialTheme.typography.labelLarge, color = metaColor)
         Column {
-            Text(title, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                detail,
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = scheme.onSurfaceVariant,
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = detail,
+                style = NumericLabelSmallStyle,
+                color = metaColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Preview(name = "PresetGrid Light", showBackground = true)
+@Preview(name = "PresetGrid Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
+@Composable
+private fun PresetGridPreview() {
+    val state = remember {
+        PresetsUiState(
+            items = listOf(
+                Preset(valid = true, pan = 0.0, tilt = 0.0, name = "Center"),
+                Preset(valid = true, pan = -45.0, tilt = 12.0, name = "Desk"),
+                Preset(valid = true, pan = 90.0, tilt = -10.0, name = ""),
+                Preset(),
+                Preset(),
+                Preset(valid = true, pan = 165.0, tilt = 40.0, name = "Whiteboard"),
+            ),
+            canSavePreset = true,
+            supportsV11 = true,
+        )
+    }
+    CamxTheme {
+        Surface {
+            PresetGrid(
+                state = state,
+                supportsEdit = state.supportsV11,
+                onRecall = {},
+                onEdit = {},
+                modifier = Modifier.padding(16.dp),
             )
         }
     }

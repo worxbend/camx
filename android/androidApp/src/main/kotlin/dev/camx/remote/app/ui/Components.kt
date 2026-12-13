@@ -22,7 +22,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 
@@ -32,14 +31,14 @@ fun GradientButton(text: String, onClick: () -> Unit, modifier: Modifier = Modif
     Box(
         modifier
             .defaultMinSize(minHeight = 52.dp)
-            .alpha(if (enabled) 1f else 0.45f) // before background so the whole button fades
+            .alpha(if (enabled) 1f else DISABLED_ALPHA) // before background so the whole button fades
             .clip(CircleShape)
             .background(ChampagneGradient)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 24.dp, vertical = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = MaterialTheme.typography.labelLarge, color = Color(0xFF1E160A))
+        Text(text, style = MaterialTheme.typography.labelLarge, color = OnChampagne)
     }
 }
 
@@ -68,12 +67,11 @@ fun StatusPill(text: String, tone: Tone, modifier: Modifier = Modifier) {
     }
     Row(
         modifier
-            .clip(CircleShape)
-            .background(scheme.surfaceContainerHigh)
+            .background(scheme.surfaceContainerHigh, CircleShape)
             .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        Box(Modifier.size(8.dp).background(dot, CircleShape))
         Spacer(Modifier.width(8.dp))
         Text(text, style = MaterialTheme.typography.labelMedium, color = scheme.onSurface)
     }

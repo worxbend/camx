@@ -1,17 +1,21 @@
 package dev.camx.remote.app
 
-import android.app.Application
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
+import android.annotation.SuppressLint
+import android.content.Context
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import dev.camx.remote.beaconDatagrams
 import dev.camx.remote.camxHttpClient
 import dev.camx.remote.client.CamxClient
+import dev.camx.remote.client.CamxTransport
+import dev.camx.remote.client.REQUEST_TIMEOUT_MS
+import dev.camx.remote.client.isValidApiToken
+import dev.camx.remote.discovery.Datagram
 import dev.camx.remote.discovery.DeviceRegistry
 import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.discovery.parseManualAddress
@@ -19,164 +23,461 @@ import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.parseBeacon
 import dev.camx.remote.session.CamxSession
+import dev.camx.remote.session.SessionState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import kotlin.time.TimeSource
 
-/** A camera the remote screen is talking to. */
-class Connection(val device: FoundDevice, val session: CamxSession)
+data class CamxUiState(
+    val devices: List<FoundDevice> = emptyList(),
+    val discoveryError: String? = null,
+    val activeDevice: FoundDevice? = null,
+    val sessionState: SessionState? = null,
+    val tokenRequest: FoundDevice? = null,
+)
 
-class CamxViewModel(app: Application) : AndroidViewModel(app) {
-    private val origin = TimeSource.Monotonic.markNow()
-    fun now(): Long = origin.elapsedNow().inWholeMilliseconds
+sealed interface CamxUiEffect {
+    data class ShowMessage(val text: String) : CamxUiEffect
+}
 
+class CamxViewModel internal constructor(
+    private val tokenRepository: TokenRepository,
+    private val savedCameras: SavedCameraRepository,
+    private val beaconFlowProvider: () -> Flow<Datagram>,
+    private val transportFactory: (FoundDevice, String) -> CamxTransport,
+    private val clock: () -> Long,
+    // Process-scoped ProcessLifecycleOwner lifecycle, never an Activity lifecycle.
+    @SuppressLint("StaticFieldLeak")
+    private val processLifecycle: Lifecycle,
+    private val onClose: () -> Unit = {},
+    private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
     private val registry = DeviceRegistry()
-    val devices = registry.devices
-    private val tokens = TokenStore(app)
-    private val saved = SavedCameras(app)
-    private val http = camxHttpClient()
-    private var discovery: Job? = null
 
-    var discoveryError by mutableStateOf<String?>(null)
-        private set
-    var connection by mutableStateOf<Connection?>(null)
-        private set
-    /** Device waiting for the user to type its API token. */
-    var tokenRequest by mutableStateOf<FoundDevice?>(null)
-        private set
+    private val _uiState = MutableStateFlow(CamxUiState())
+    val uiState: StateFlow<CamxUiState> = _uiState.asStateFlow()
+
+    private val _effects = Channel<CamxUiEffect>(Channel.BUFFERED)
+    val effects: Flow<CamxUiEffect> = _effects.receiveAsFlow()
+
+    private var syncedManualKeys: Set<String> = emptySet()
+    private var discoveryJob: Job? = null
+    private var connectJob: Job? = null
+    private var nudgeJob: Job? = null
+    private var activeSession: CamxSession? = null
+    private var sessionObserverJob: Job? = null
+    private var sessionCommandJob: Job? = null
 
     // Process-level, so a rotation does not count as leaving the app.
-    private val foreground = object : DefaultLifecycleObserver {
+    private val foregroundObserver = object : DefaultLifecycleObserver {
         override fun onStart(owner: LifecycleOwner) {
-            connection?.session?.start()
+            val session = activeSession ?: return
+            ensureCommandScope()
+            session.start()
         }
 
         override fun onStop(owner: LifecycleOwner) {
-            connection?.session?.onBackground()
+            cancelConnect()
+            cancelNudge()
+            cancelCommandScope()
+            activeSession?.onBackground()
             stopDiscovery()
         }
     }
 
     init {
-        ProcessLifecycleOwner.get().lifecycle.addObserver(foreground)
-        viewModelScope.launch {
-            saved.all().forEach { (host, port) -> registry.addManual(host, port) }
-        }
+        processLifecycle.addObserver(foregroundObserver)
+        observeRegistryDevices()
+        observeSavedCameras()
     }
 
+    fun now(): Long = clock()
+
     fun startDiscovery() {
-        if (discovery?.isActive == true) return
-        discoveryError = null
-        discovery = viewModelScope.launch {
-            launch {
+        if (discoveryJob?.isActive == true) return
+        _uiState.update { it.copy(discoveryError = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            val expiryJob = launch {
                 while (isActive) {
-                    registry.expire(now())
-                    delay(1_000)
+                    registry.expire(clock())
+                    delay(EXPIRY_TICK_MS)
                 }
             }
             try {
-                beaconDatagrams(getApplication()).collect { datagram ->
-                    parseBeacon(datagram.payload, datagram.sourceHost)?.let { registry.onBeacon(it, now()) }
+                beaconFlowProvider().collect { datagram ->
+                    parseBeacon(datagram.payload, datagram.sourceHost)?.let { beacon ->
+                        registry.onBeacon(beacon, clock())
+                    }
                 }
-            } catch (e: IOException) {
-                discoveryError = "Automatic discovery is unavailable (${e.message}). Add the camera by IP."
+            } catch (_: IOException) {
+                _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
+            } catch (_: SecurityException) {
+                _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
+            } finally {
+                expiryJob.cancel()
+                if (discoveryJob === currentJob) {
+                    discoveryJob = null
+                }
             }
         }
+        discoveryJob = job
+        job.start()
     }
 
     fun stopDiscovery() {
-        discovery?.cancel()
-        discovery = null
+        discoveryJob?.cancel()
+        discoveryJob = null
     }
 
     /** Returns false when the text is not an IPv4 address with optional port. */
     fun addManual(input: String): Boolean {
         val (host, port) = parseManualAddress(input) ?: return false
-        connect(registry.addManual(host, port))
-        viewModelScope.launch { saved.add(host, port) }
+        val device = FoundDevice(
+            key = "ip:$host:$port",
+            name = host,
+            host = host,
+            port = port,
+            firmware = "",
+            lastSeenMs = null,
+        )
+        viewModelScope.launch {
+            try {
+                savedCameras.add(host, port)
+            } catch (_: IOException) {
+                emitMessage(MSG_SAVE_CAMERA_FAILED)
+            }
+        }
+        connect(device)
         return true
     }
 
     /** Removes a camera added by IP from the list, with its stored token. */
     fun forget(device: FoundDevice) {
         if (!device.isManual) return
-        registry.removeManual(device.key)
+        _uiState.update { state ->
+            if (state.tokenRequest?.key == device.key) state.copy(tokenRequest = null) else state
+        }
         viewModelScope.launch {
-            saved.remove(device.host, device.port)
-            tokens.remove(device.key)
+            try {
+                savedCameras.remove(device.host, device.port)
+            } catch (_: IOException) {
+                emitMessage(MSG_FORGET_CAMERA_FAILED)
+                return@launch
+            }
+            try {
+                tokenRepository.remove(device.key)
+            } catch (_: IOException) {
+                emitMessage(MSG_REMOVE_TOKEN_FAILED)
+            }
         }
     }
 
     fun connect(device: FoundDevice) {
-        viewModelScope.launch {
-            val token = tokens.get(device.key)
-            if (token == null) tokenRequest = device else open(device, token)
+        launchConnect {
+            val token = try {
+                tokenRepository.get(device.key)
+            } catch (_: IOException) {
+                emitMessage(MSG_READ_TOKEN_FAILED)
+                null
+            }
+            if (token == null || !isValidApiToken(token)) {
+                _uiState.update { it.copy(tokenRequest = device) }
+            } else {
+                open(device, token)
+            }
         }
     }
 
     fun requestToken(device: FoundDevice) {
-        tokenRequest = device
+        _uiState.update { it.copy(tokenRequest = device) }
     }
 
     fun dismissToken() {
-        tokenRequest = null
+        _uiState.update { it.copy(tokenRequest = null) }
     }
 
     fun submitToken(device: FoundDevice, token: String) {
-        tokenRequest = null
-        viewModelScope.launch {
-            tokens.put(device.key, token)
+        cancelConnect()
+        if (!isValidApiToken(token)) {
+            emitMessage(MSG_INVALID_TOKEN)
+            return
+        }
+        _uiState.update { it.copy(tokenRequest = null) }
+        launchConnect {
+            try {
+                tokenRepository.put(device.key, token)
+            } catch (_: IOException) {
+                emitMessage(MSG_SAVE_TOKEN_FAILED)
+            }
             open(device, token)
         }
     }
 
-    private fun open(device: FoundDevice, token: String) {
-        connection?.session?.onBackground()
-        val session = CamxSession(CamxClient(http, device.baseUrl, token), viewModelScope, ::now)
-        connection = Connection(device, session)
-        stopDiscovery()
-        session.start()
-    }
-
     /** Leaving the remote screen: STOP if this phone could be moving the head. */
     fun disconnect() {
-        connection?.session?.onBackground()
-        connection = null
+        cancelConnect()
+        cancelNudge()
+        cancelCommandScope()
+        cancelSessionObservers()
+        val session = activeSession
+        activeSession = null
+        session?.onBackground()
+        _uiState.update { it.copy(activeDevice = null, sessionState = null) }
     }
 
     fun send(command: Command) {
-        val session = connection?.session ?: return
-        viewModelScope.launch { session.send(command) }
+        val session = activeSession ?: return
+        val scope = activeCommandScope() ?: return
+        scope.launch {
+            session.send(command)
+        }
     }
 
     fun stop() {
-        connection?.session?.stop()
+        cancelNudge()
+        activeSession?.stop()
     }
 
     fun jog(vector: JogVector) {
-        connection?.session?.setJog(vector)
+        cancelNudge()
+        activeSession?.setJog(vector)
     }
 
     /** Short jog for accessibility actions, where dragging is not practical. */
     fun nudge(vector: JogVector) {
-        val session = connection?.session ?: return
-        viewModelScope.launch {
-            session.setJog(vector)
-            delay(NUDGE_MS)
-            session.setJog(JogVector.Zero)
+        val session = activeSession ?: return
+        val scope = activeCommandScope() ?: return
+        cancelNudge()
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                session.setJog(vector)
+                delay(NUDGE_MS)
+                session.setJog(JogVector.Zero)
+            } finally {
+                if (nudgeJob === currentJob) {
+                    nudgeJob = null
+                }
+            }
         }
+        nudgeJob = job
+        job.start()
     }
 
     override fun onCleared() {
-        ProcessLifecycleOwner.get().lifecycle.removeObserver(foreground)
-        connection?.session?.close()
-        http.close()
+        processLifecycle.removeObserver(foregroundObserver)
+        cancelConnect()
+        cancelNudge()
+        stopDiscovery()
+        cancelCommandScope()
+        cancelSessionObservers()
+        val session = activeSession
+        activeSession = null
+        _effects.close()
+
+        if (session != null && session.needsEmergencyStop()) {
+            session.close()
+            val cleanupScope = CoroutineScope(SupervisorJob() + cleanupDispatcher)
+            cleanupScope.launch {
+                try {
+                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                        session.stopAndAwait()
+                    }
+                } finally {
+                    try {
+                        onClose()
+                    } finally {
+                        cleanupScope.cancel()
+                    }
+                }
+            }
+        } else {
+            session?.close()
+            onClose()
+        }
     }
 
-    private companion object {
-        const val NUDGE_MS = 700L
+    private fun open(device: FoundDevice, token: String) {
+        cancelNudge()
+        cancelCommandScope()
+        cancelSessionObservers()
+        activeSession?.onBackground()
+
+        val session = CamxSession(transportFactory(device, token), viewModelScope, clock)
+        activeSession = session
+        observeSession(session)
+        _uiState.update { it.copy(activeDevice = device, sessionState = session.state.value) }
+        stopDiscovery()
+
+        if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            ensureCommandScope()
+            session.start()
+        }
+    }
+
+    private fun observeRegistryDevices() {
+        viewModelScope.launch {
+            registry.devices.collect { devices ->
+                _uiState.update { it.copy(devices = devices) }
+            }
+        }
+    }
+
+    private fun observeSavedCameras() {
+        viewModelScope.launch {
+            savedCameras.addresses
+                .catch { e ->
+                    if (e is IOException) {
+                        emitMessage(MSG_READ_CAMERAS_FAILED)
+                    } else {
+                        throw e
+                    }
+                }
+                .collect(::reconcileManualDevices)
+        }
+    }
+
+    private fun reconcileManualDevices(addresses: List<Pair<String, Int>>) {
+        val desiredKeys = LinkedHashSet<String>(addresses.size)
+        for ((host, port) in addresses) {
+            desiredKeys.add(registry.addManual(host, port).key)
+        }
+        for (staleKey in syncedManualKeys - desiredKeys) {
+            registry.removeManual(staleKey)
+        }
+        syncedManualKeys = desiredKeys
+    }
+
+    private fun observeSession(session: CamxSession) {
+        val observerJob = SupervisorJob(viewModelScope.coroutineContext[Job])
+        sessionObserverJob = observerJob
+        val observerScope = CoroutineScope(viewModelScope.coroutineContext + observerJob)
+        observerScope.launch {
+            session.state.collect { state ->
+                if (activeSession === session) {
+                    _uiState.update { it.copy(sessionState = state) }
+                }
+            }
+        }
+        observerScope.launch {
+            session.notices.collect { notice ->
+                if (activeSession === session) {
+                    emitMessage(notice.text)
+                }
+            }
+        }
+    }
+
+    private fun launchConnect(block: suspend () -> Unit) {
+        cancelConnect()
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                block()
+            } finally {
+                if (connectJob === currentJob) {
+                    connectJob = null
+                }
+            }
+        }
+        connectJob = job
+        job.start()
+    }
+
+    private fun cancelConnect() {
+        connectJob?.cancel()
+        connectJob = null
+    }
+
+    private fun cancelNudge() {
+        nudgeJob?.cancel()
+        nudgeJob = null
+    }
+
+    private fun ensureCommandScope(): CoroutineScope {
+        val existing = sessionCommandJob
+        val commandJob = if (existing != null && existing.isActive) {
+            existing
+        } else {
+            SupervisorJob(viewModelScope.coroutineContext[Job]).also { sessionCommandJob = it }
+        }
+        return CoroutineScope(viewModelScope.coroutineContext + commandJob)
+    }
+
+    private fun activeCommandScope(): CoroutineScope? {
+        val commandJob = sessionCommandJob?.takeIf(Job::isActive) ?: return null
+        return CoroutineScope(viewModelScope.coroutineContext + commandJob)
+    }
+
+    private fun cancelCommandScope() {
+        sessionCommandJob?.cancel()
+        sessionCommandJob = null
+    }
+
+    private fun cancelSessionObservers() {
+        sessionObserverJob?.cancel()
+        sessionObserverJob = null
+    }
+
+    private fun emitMessage(text: String) {
+        _effects.trySend(CamxUiEffect.ShowMessage(text))
+    }
+
+    companion object {
+        private const val NUDGE_MS = 700L
+        private const val EXPIRY_TICK_MS = 1_000L
+
+        private const val MSG_DISCOVERY_UNAVAILABLE =
+            "Automatic discovery is unavailable on this network. Add the camera by IP."
+        private const val MSG_INVALID_TOKEN =
+            "API token must contain printable ASCII characters without spaces."
+        private const val MSG_READ_CAMERAS_FAILED = "Could not load saved cameras."
+        private const val MSG_SAVE_CAMERA_FAILED = "Could not save camera on this device."
+        private const val MSG_FORGET_CAMERA_FAILED = "Could not remove saved camera."
+        private const val MSG_READ_TOKEN_FAILED = "Could not read saved API token."
+        private const val MSG_SAVE_TOKEN_FAILED = "Could not save API token on this device."
+        private const val MSG_REMOVE_TOKEN_FAILED = "Could not remove saved API token."
+
+        fun factory(context: Context): ViewModelProvider.Factory {
+            val appContext = context.applicationContext ?: context
+            return object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(CamxViewModel::class.java)) {
+                        "Unsupported ViewModel class: ${modelClass.name}"
+                    }
+                    val origin = TimeSource.Monotonic.markNow()
+                    val http = camxHttpClient()
+                    return CamxViewModel(
+                        tokenRepository = TokenStore(appContext),
+                        savedCameras = SavedCameras(appContext),
+                        beaconFlowProvider = { beaconDatagrams(appContext) },
+                        transportFactory = { device, token -> CamxClient(http, device.baseUrl, token) },
+                        clock = { origin.elapsedNow().inWholeMilliseconds },
+                        processLifecycle = ProcessLifecycleOwner.get().lifecycle,
+                        onClose = http::close,
+                    ) as T
+                }
+            }
+        }
     }
 }

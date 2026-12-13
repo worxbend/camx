@@ -17,8 +17,11 @@ import androidx.compose.ui.unit.sp
 
 val Champagne = Color(0xFFC9A36A)
 val Bronze = Color(0xFF8C6A3F)
+val OnChampagne = Color(0xFF1E160A)
+val LensCenter = Color(0xFF16171A)
 val StopRed = Color(0xFFD7392E)
 val Amber = Color(0xFFC98A1B)
+const val DISABLED_ALPHA = 0.45f
 val ChampagneGradient = Brush.linearGradient(listOf(Champagne, Bronze))
 
 private val Light = lightColorScheme(
@@ -86,14 +89,21 @@ private val CamxType = base.copy(
     labelLarge = base.labelLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
 )
 
+/** Precomputed tabular-figure styles so live numeric readouts do not jitter or allocate on recomposition. */
+val NumericHeadlineStyle: TextStyle = CamxType.headlineMedium.copy(fontFeatureSettings = "tnum")
+val NumericTitleSmallStyle: TextStyle = CamxType.titleSmall.copy(fontFeatureSettings = "tnum")
+val NumericLabelSmallStyle: TextStyle = CamxType.labelSmall.copy(fontFeatureSettings = "tnum")
+
 /** Tabular figures so live angle readouts do not jitter. */
-val NumericStyle: TextStyle
-    @Composable get() = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum")
+val NumericStyle: TextStyle = NumericHeadlineStyle
 
 @Composable
-fun CamxTheme(content: @Composable () -> Unit) {
+fun CamxTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit,
+) {
     MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) Dark else Light,
+        colorScheme = if (darkTheme) Dark else Light,
         shapes = CamxShapes,
         typography = CamxType,
         content = content,

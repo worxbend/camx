@@ -1,9 +1,12 @@
 package dev.camx.remote
 
+import dev.camx.remote.protocol.BEACON_MAX_BYTES
 import dev.camx.remote.protocol.Beacon
+import dev.camx.remote.protocol.VALID_PORT_RANGE
 import dev.camx.remote.protocol.parseBeacon
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class BeaconTest {
@@ -17,6 +20,22 @@ class BeaconTest {
         assertEquals(
             Beacon("a1b2c3d4e5f6", "camx-mini", "CAMX Mini", "camx-mini-1.1.0", "192.168.1.40", 80),
             parse(valid),
+        )
+    }
+
+    @Test
+    fun appliesDefaultsWhenOptionalFieldsAreOmitted() {
+        val minimal = """{"camx":1,"id":"a1b2c3d4e5f6","http":80}"""
+        assertEquals(
+            Beacon(
+                id = "a1b2c3d4e5f6",
+                name = "CAMX",
+                model = "CAMX",
+                firmware = "",
+                host = "192.168.1.40",
+                httpPort = 80,
+            ),
+            parse(minimal),
         )
     }
 
@@ -45,10 +64,16 @@ class BeaconTest {
     }
 
     @Test
-    fun rejectsOversizePayload() {
-        val big = valid.replace("camx-mini\"", "camx-mini" + "x".repeat(200) + "\"")
-        assertEquals(true, big.length > 256)
-        assertNull(parse(big))
+    fun acceptsExactMaxBytesAndRejectsOneByteOver() {
+        val prefix = """{"camx":1,"id":"a1b2c3d4e5f6","http":80,"pad":""""
+        val suffix = """"}"""
+        val exactPayload = prefix + "x".repeat(BEACON_MAX_BYTES - prefix.length - suffix.length) + suffix
+        assertEquals(BEACON_MAX_BYTES, exactPayload.encodeToByteArray().size)
+        assertNotNull(parse(exactPayload))
+
+        val overPayload = prefix + "x".repeat(BEACON_MAX_BYTES + 1 - prefix.length - suffix.length) + suffix
+        assertEquals(BEACON_MAX_BYTES + 1, overPayload.encodeToByteArray().size)
+        assertNull(parse(overPayload))
     }
 
     @Test
@@ -56,5 +81,23 @@ class BeaconTest {
         val beacon = parseBeacon(valid.replace("\"http\":80", "\"http\":8080").encodeToByteArray(), "10.0.0.9")
         assertEquals("10.0.0.9", beacon?.host)
         assertEquals(8080, beacon?.httpPort)
+    }
+
+    @Test
+    fun rejectsBlankHostUnsupportedApiAndUnsafeTextFields() {
+        assertEquals(1..65535, VALID_PORT_RANGE)
+        assertNull(parseBeacon(valid.encodeToByteArray(), ""))
+        assertNull(parseBeacon(valid.encodeToByteArray(), "   "))
+        assertNotNull(parse(valid.replace("\"api\":1,", "")))
+        assertNull(parse(valid.replace("\"api\":1", "\"api\":0")))
+        assertNull(parse(valid.replace("\"api\":1", "\"api\":2")))
+        assertNull(parse(valid.replace("\"api\":1", "\"api\":\"1\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"camx\\nmini\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"camx\\u0007mini\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"camx\\u202emini\"")))
+        assertNull(parse(valid.replace("\"CAMX Mini\"", "\"CAMX\\u007fMini\"")))
+        assertNull(parse(valid.replace("\"camx-mini-1.1.0\"", "\"fw\\t1.1.0\"")))
+        assertNull(parse(valid.replace("\"camx-mini\"", "\"${"a".repeat(65)}\"")))
+        assertNotNull(parse(valid.replace("\"camx-mini\"", "\"${"a".repeat(64)}\"")))
     }
 }

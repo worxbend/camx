@@ -4,15 +4,20 @@ import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.Reply
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.DeviceState
+import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.MAX_SEQ
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -47,7 +52,20 @@ data class SessionTiming(
     val idlePollMs: Long = 150,
     /** The firmware rejects a changed vector while jogging; re-aim (brake, wait, send) past this change. */
     val reaimThreshold: Double = 0.5,
-)
+) {
+    init {
+        require(tickMs > 0L) { "tickMs must be positive" }
+        require(pollMs > 0L) { "pollMs must be positive" }
+        require(heartbeatMs > 0L) { "heartbeatMs must be positive" }
+        require(jogRenewMs > 0L) { "jogRenewMs must be positive" }
+        require(jogSettleMs >= 0L) { "jogSettleMs must be non-negative" }
+        require(jogSettleMaxMs >= jogSettleMs) { "jogSettleMaxMs must be >= jogSettleMs" }
+        require(idlePollMs > 0L) { "idlePollMs must be positive" }
+        require(reaimThreshold.isFinite() && reaimThreshold > 0.0) {
+            "reaimThreshold must be finite and positive"
+        }
+    }
+}
 
 /**
  * Enforces the API v1 session rules for one camera:
@@ -68,23 +86,24 @@ class CamxSession(
     private val _state = MutableStateFlow(SessionState())
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
+    private val _notices = Channel<Notice>(Channel.BUFFERED)
+    /** One-shot user notices that do not replay across configuration changes. */
+    val notices: Flow<Notice> = _notices.receiveAsFlow()
+
     private val mutex = Mutex()
+    private val jogTracker = JogTracker()
     private var loop: Job? = null
 
     private var known: DeviceState? = null
     private var link = Link.Connecting
     private var owned = false
+    private var closed = false
     private var needsRefresh = true
     private var lastSentSeq: Long? = null
+    private var seqExhaustedEpoch: Long? = null
     private var lastReadAt = NEVER
     private var lastReadAttemptAt = NEVER
     private var lastMutationAt = NEVER
-    private var lastJogAt = NEVER
-    private var activeJog = JogVector.Zero
-    private var desiredJog = JogVector.Zero
-    private var desiredSince = NEVER
-    private var engagedAt = NEVER
-    private var jogBlocked = false
     private var stopGeneration = 0
     private var pendingOp: String? = null
     private var notice: Notice? = null
@@ -93,10 +112,13 @@ class CamxSession(
     /** Starts (or restarts) the session. Ownership always starts false: no auto-arm. */
     fun start() {
         if (loop?.isActive == true) return
+        closed = false
         owned = false
         needsRefresh = true
-        activeJog = JogVector.Zero
-        desiredJog = JogVector.Zero
+        lastSentSeq = null
+        pendingOp = null
+        seqExhaustedEpoch = null
+        jogTracker.reset()
         link = Link.Connecting
         publish()
         loop = scope.launch { run() }
@@ -104,63 +126,100 @@ class CamxSession(
 
     /** Stops polling and heartbeats. Does not send anything by itself. */
     fun close() {
+        closed = true
         loop?.cancel()
         loop = null
     }
 
+    /** True when this session owns an armed camera, has a jog active/desired, or has an arm request in flight. */
+    fun needsEmergencyStop(): Boolean =
+        (owned && known?.armed == true) ||
+            jogTracker.isActiveOrDesired ||
+            pendingOp == Command.Arm.op
+
     /** App left the foreground: STOP if anything could move, then go quiet. */
     fun onBackground() {
-        val armedHere = owned && known?.armed == true
-        if (armedHere || !activeJog.isZero || !desiredJog.isZero) stop()
+        if (needsEmergencyStop()) stop()
         close()
     }
 
     /** Desired jog from the pad. Zero is sent promptly; non-zero follows the lease rules. */
     fun setJog(vector: JogVector) {
-        if (vector == desiredJog) return
-        if (vector.isZero) jogBlocked = false
-        if (desiredJog.isZero && !vector.isZero) engagedAt = now()
-        if (activeJog.isZero && !vector.isZero) desiredSince = now() // not moving yet: wait for the final value
-        desiredJog = vector
+        jogTracker.onDesiredChange(vector, now())
     }
 
     /** Latched STOP, sent immediately on its own request. Never retried automatically. */
     fun stop() {
-        stopGeneration++
-        val generation = stopGeneration
-        desiredJog = JogVector.Zero
-        activeJog = JogVector.Zero
-        jogBlocked = false
-        owned = false
-        publish()
-        scope.launch {
-            when (val reply = transport.command(Command.Stop.encode(null, null))) {
-                is Reply.State -> adopt(reply.state, Command.Stop, generation, reply.accepted)
-                Reply.Unauthorized -> unauthorized()
-                else -> notify(MSG_STOP_UNCONFIRMED)
-            }
-            publish()
-        }
+        val generation = beginStop()
+        scope.launch { dispatchStop(generation) }
+    }
+
+    /** Sends latched STOP immediately and suspends until the camera replies or fails. */
+    suspend fun stopAndAwait() {
+        val generation = beginStop()
+        dispatchStop(generation)
     }
 
     /** A user command. Reads state first if needed; returns true when the camera accepted it. */
     suspend fun send(command: Command): Boolean {
         require(command !is Command.Stop) { "use stop()" }
+        val genAtCall = stopGeneration
         return mutex.withLock {
+            if (closed || genAtCall != stopGeneration) return@withLock false
+            val wasOffline = link == Link.Offline
             if (known == null || needsRefresh) refresh()
+            if (closed || genAtCall != stopGeneration || link == Link.Unauthorized) return@withLock false
             if (known == null || needsRefresh) {
-                notify(MSG_OFFLINE)
-                publish()
-                false
-            } else {
-                pendingOp = command.op
-                publish()
-                mutate(command).also {
-                    pendingOp = null
+                if (wasOffline) {
+                    notify(MSG_OFFLINE)
                     publish()
                 }
+                return@withLock false
+            }
+            pendingOp = command.op
+            publish()
+            try {
+                mutate(command)
+            } finally {
+                pendingOp = null
+                publish()
             }
         }
+    }
+
+    private fun beginStop(): Int {
+        stopGeneration++
+        lastSentSeq = null
+        jogTracker.clearOnStop()
+        owned = false
+        publish()
+        return stopGeneration
+    }
+
+    private suspend fun dispatchStop(generation: Int) {
+        val reply = try {
+            transport.command(Command.Stop.encode(null, null))
+        } catch (e: CancellationException) {
+            if (generation == stopGeneration) {
+                needsRefresh = true
+                publish()
+            }
+            throw e
+        }
+        if (generation != stopGeneration) {
+            needsRefresh = true
+            publish()
+            return
+        }
+        when (reply) {
+            is Reply.State -> adopt(reply.state, Command.Stop, generation, reply.accepted)
+            Reply.Unauthorized -> unauthorized()
+            Reply.Timeout, is Reply.Failed -> {
+                needsRefresh = true
+                notify(MSG_STOP_UNCONFIRMED)
+            }
+        }
+        publish()
     }
 
     private suspend fun run() {
@@ -170,50 +229,45 @@ class CamxSession(
         }
     }
 
-    private suspend fun step(t: Long) {
+    private suspend fun step(nowMs: Long) {
         val device = known
         if (device == null || needsRefresh) {
-            val gap = if (link == Link.Offline) timing.pollMs else 0
-            if (t - lastReadAttemptAt >= gap) refresh()
+            val gap = if (link == Link.Offline) timing.pollMs else 0L
+            if (nowMs - lastReadAttemptAt >= gap) refresh()
             return
         }
-        when (val action = jogAction(t, device)) {
-            is JogAction.Send -> return run { mutate(Command.Jog(action.vector)) }
-            JogAction.WaitIdle -> return run { if (t - lastReadAt >= timing.idlePollMs) refresh() }
-            JogAction.None -> Unit
-        }
-        when {
-            !activeJog.isZero && t - lastJogAt >= timing.jogRenewMs -> mutate(Command.Jog(activeJog))
-            owned && device.armed && !device.stopped && t - lastMutationAt >= timing.heartbeatMs ->
-                mutate(Command.Heartbeat)
-            t - lastReadAt >= timing.pollMs -> refresh()
-        }
-    }
-
-    private fun jogAction(t: Long, device: DeviceState): JogAction {
-        val desired = desiredJog
-        return when {
-            desired.isZero -> if (activeJog.isZero) JogAction.None else JogAction.Send(JogVector.Zero)
-            jogBlocked || !owned -> JogAction.None
-            !activeJog.isZero ->
-                if (desired.distanceTo(activeJog) < timing.reaimThreshold) JogAction.None
-                else JogAction.Send(JogVector.Zero) // brake first; the new vector follows at rest
-            t - desiredSince < timing.jogSettleMs && t - engagedAt < timing.jogSettleMaxMs -> JogAction.None
-            device.moving || device.jogging -> JogAction.WaitIdle
-            else -> JogAction.Send(desired)
+        val heartbeatDue = owned && device.armed && !device.stopped &&
+            nowMs - lastMutationAt >= timing.heartbeatMs
+        when (val action = jogTracker.nextAction(nowMs, device, owned, timing)) {
+            is JogAction.Send -> mutate(Command.Jog(action.vector))
+            JogAction.WaitIdle -> when {
+                heartbeatDue -> mutate(Command.Heartbeat)
+                nowMs - lastReadAt >= timing.idlePollMs -> refresh()
+            }
+            JogAction.None -> when {
+                jogTracker.needsRenewal(nowMs, timing) -> mutate(Command.Jog(jogTracker.activeJog))
+                heartbeatDue -> mutate(Command.Heartbeat)
+                nowMs - lastReadAt >= timing.pollMs -> refresh()
+            }
         }
     }
 
     private suspend fun refresh() {
-        lastReadAttemptAt = now()
         val generation = stopGeneration
-        when (val reply = transport.readState()) {
+        val reply = transport.readState()
+        lastReadAttemptAt = now()
+        if (generation != stopGeneration) {
+            needsRefresh = true
+            publish()
+            return
+        }
+        when (reply) {
             is Reply.State -> adopt(reply.state, command = null, generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
             Reply.Timeout, is Reply.Failed -> {
                 if (link != Link.Offline) notify(MSG_OFFLINE)
                 link = Link.Offline
-                dropJog()
+                jogTracker.dropJog()
             }
         }
         publish()
@@ -222,61 +276,98 @@ class CamxSession(
     private suspend fun mutate(command: Command): Boolean {
         val base = known ?: return false
         if (command.needsOwnership && !owned) {
-            if (command is Command.Jog) activeJog = JogVector.Zero else notify(MSG_NOT_OWNED)
+            if (command is Command.Jog) jogTracker.dropJog() else notify(MSG_NOT_OWNED)
+            publish()
             return false
         }
-        val seq = base.seq + 1
-        if (seq > MAX_SEQ) {
-            notify(MSG_SEQ_EXHAUSTED)
-            return false
-        }
+        val seq = nextSequence(base) ?: return false
         val generation = stopGeneration
         lastSentSeq = seq
         val sentAt = now()
-        val reply = transport.command(command.encode(base.epoch, seq))
-        var lapsed = false
+        val reply = sendCommandOrAbort(command.encode(base.epoch, seq))
+        if (generation != stopGeneration) {
+            needsRefresh = true
+            publish()
+            return false
+        }
+        val accepted = applyMutationReply(command, reply, generation, sentAt)
+        publish()
+        return accepted
+    }
+
+    private fun nextSequence(base: DeviceState): Long? {
+        if (base.epoch in 0L..MAX_SEQ && base.seq in 0L until MAX_SEQ) {
+            return base.seq + 1L
+        }
+        jogTracker.dropJog()
+        owned = false
+        if (seqExhaustedEpoch != base.epoch) {
+            seqExhaustedEpoch = base.epoch
+            notify(MSG_SEQ_EXHAUSTED)
+        }
+        publish()
+        return null
+    }
+
+    private suspend fun sendCommandOrAbort(body: String): Reply = try {
+        transport.command(body)
+    } catch (e: CancellationException) {
+        needsRefresh = true
+        jogTracker.dropJog()
+        publish()
+        throw e
+    }
+
+    private fun applyMutationReply(
+        command: Command,
+        reply: Reply,
+        generation: Int,
+        sentAt: Long,
+    ): Boolean {
+        var outcome: JogOutcome = JogOutcome.Rejected
         val accepted = when (reply) {
             is Reply.State -> {
-                lastMutationAt = now()
-                lapsed = command is Command.Jog && isLapsedRenewal(command.vector, reply)
+                val code = reply.state.resultCode
+                if (code != FirmwareCode.Invalid && code != FirmwareCode.Stale) {
+                    lastMutationAt = sentAt
+                }
+                val lapsed = command is Command.Jog && jogTracker.isLapsedRenewal(command.vector, reply)
                 adopt(reply.state, command, generation, reply.accepted)
-                if (!reply.accepted && command !is Command.Heartbeat && !lapsed) notify(friendlyResult(reply.state.result))
+                outcome = resolveJogOutcome(command, reply.accepted, lapsed)
+                if (!reply.accepted && command !is Command.Heartbeat && !lapsed) {
+                    notify(friendlyResult(code))
+                }
                 reply.accepted
             }
             Reply.Unauthorized -> {
                 unauthorized()
                 false
             }
-            Reply.Timeout, is Reply.Failed -> {
+            Reply.Timeout -> {
                 // The action may already have started on the device: never resend it.
                 needsRefresh = true
-                dropJog()
+                jogTracker.dropJog()
                 notify(msgTimeout(command.op))
                 false
             }
+            is Reply.Failed -> {
+                // The action may already have reached the device: never resend it.
+                needsRefresh = true
+                jogTracker.dropJog()
+                notify(msgCommandFailed(command.op))
+                false
+            }
         }
-        if (command is Command.Jog) afterJog(command.vector, accepted, lapsed, sentAt)
-        publish()
+        if (command is Command.Jog) {
+            jogTracker.applyOutcome(command.vector, outcome, sentAt)
+        }
         return accepted
     }
 
-    /**
-     * A renewal of the running jog that came back "busy": it arrived after the 500 ms lease, so the
-     * camera is braking and saw a new jog. That is the network's fault, not the user's.
-     */
-    private fun isLapsedRenewal(vector: JogVector, reply: Reply.State) =
-        !reply.accepted && reply.state.result == "busy" && !vector.isZero && vector == activeJog
-
-    private fun afterJog(vector: JogVector, accepted: Boolean, lapsed: Boolean, sentAt: Long) {
-        if (accepted) {
-            activeJog = vector
-            lastJogAt = sentAt // the device's lease runs from when it received this jog
-        } else if (lapsed) {
-            activeJog = JogVector.Zero // the finger is still down: jogAction waits for rest, then resends
-        } else {
-            activeJog = JogVector.Zero
-            if (!vector.isZero) jogBlocked = true // wait for the finger to lift before trying again
-        }
+    private fun resolveJogOutcome(command: Command, accepted: Boolean, lapsed: Boolean): JogOutcome = when {
+        accepted && (owned || (command is Command.Jog && command.vector.isZero)) -> JogOutcome.Accepted
+        lapsed && owned -> JogOutcome.LapsedRenewal
+        else -> JogOutcome.Rejected
     }
 
     private fun adopt(next: DeviceState, command: Command?, generation: Int, accepted: Boolean) {
@@ -290,41 +381,36 @@ class CamxSession(
             command == Command.Arm && accepted -> true
             !owned -> false
             previous != null && previous.epoch != next.epoch -> false
-            next.result == "stale" -> false
+            next.resultCode == FirmwareCode.Stale -> false
             command == null && next.seq != previous?.seq && next.seq != lastSentSeq -> false // foreign controller
             else -> true
         }
-        if (!owned) dropJog()
+        lastSentSeq = null
+        if (next.epoch != seqExhaustedEpoch || next.seq < MAX_SEQ) {
+            seqExhaustedEpoch = null
+        }
+        if (!owned) jogTracker.dropJog()
         known = next
         needsRefresh = false
         link = Link.Online
         lastReadAt = now()
     }
 
-    private fun dropJog() {
-        activeJog = JogVector.Zero
-        if (!desiredJog.isZero) jogBlocked = true
-    }
-
     private fun unauthorized() {
         link = Link.Unauthorized
         owned = false
-        dropJog()
+        jogTracker.dropJog()
         notify(MSG_UNAUTHORIZED)
     }
 
     private fun notify(text: String) {
-        notice = Notice(++noticeCount, text)
+        val next = Notice(++noticeCount, text)
+        notice = next
+        _notices.trySend(next)
     }
 
     private fun publish() {
-        _state.value = SessionState(link, known, owned, !activeJog.isZero, pendingOp, notice)
-    }
-
-    private sealed interface JogAction {
-        data object None : JogAction
-        data object WaitIdle : JogAction
-        data class Send(val vector: JogVector) : JogAction
+        _state.value = SessionState(link, known, owned, jogTracker.isActive, pendingOp, notice)
     }
 
     private companion object {

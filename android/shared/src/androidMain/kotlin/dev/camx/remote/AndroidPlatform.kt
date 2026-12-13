@@ -8,15 +8,22 @@ import dev.camx.remote.protocol.BEACON_MAX_BYTES
 import dev.camx.remote.protocol.BEACON_PORT
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.SocketException
 import java.net.SocketTimeoutException
 
 /** OkHttp must not silently retry a POST on a broken connection: mutations are never retried. */
@@ -33,32 +40,92 @@ fun camxHttpClient(): HttpClient = HttpClient(OkHttp) {
  * Receives discovery broadcasts on UDP [BEACON_PORT] while collected. Holds a Wi-Fi
  * MulticastLock (many phones drop broadcasts without it) and releases it on cancellation.
  */
-fun beaconDatagrams(context: Context): Flow<Datagram> = flow {
-    val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
-    val lock = wifi.createMulticastLock("camx-discovery").apply {
-        setReferenceCounted(false)
-        acquire()
-    }
-    val socket = DatagramSocket(null).apply {
-        reuseAddress = true
-        broadcast = true
-        soTimeout = 1_000 // wake up to notice cancellation
-    }
+@JvmOverloads
+fun beaconDatagrams(
+    context: Context,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): Flow<Datagram> = udpBeaconDatagrams(
+    port = BEACON_PORT,
+    ioDispatcher = ioDispatcher,
+    acquireLock = {
+        val appContext = context.applicationContext ?: context
+        val wifi: WifiManager? = appContext.getSystemService(WifiManager::class.java)
+        acquireMulticastLock(wifi)
+    },
+)
+
+internal fun udpBeaconDatagrams(
+    port: Int,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    acquireLock: () -> WifiManager.MulticastLock? = { null },
+): Flow<Datagram> = flow {
+    var lock: WifiManager.MulticastLock? = null
+    var socket: DatagramSocket? = null
     try {
-        socket.bind(InetSocketAddress(BEACON_PORT))
-        val buffer = ByteArray(BEACON_MAX_BYTES * 2) // room to see (and drop) oversize packets
-        while (currentCoroutineContext().isActive) {
-            val packet = DatagramPacket(buffer, buffer.size)
-            try {
-                socket.receive(packet)
-            } catch (_: SocketTimeoutException) {
-                continue
+        lock = acquireLock()
+        val udpSocket = DatagramSocket(null).apply {
+            reuseAddress = true
+            broadcast = true
+            soTimeout = 1_000
+        }
+        socket = udpSocket
+        coroutineScope {
+            // Unconfined cancellation closes the socket immediately so receive() wakes without waiting for soTimeout.
+            val closer = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    closeQuietly { udpSocket.close() }
+                }
             }
-            val host = packet.address?.hostAddress ?: continue
-            emit(Datagram(buffer.copyOf(packet.length), host))
+            try {
+                ensureActive()
+                try {
+                    udpSocket.bind(InetSocketAddress(port))
+                } catch (e: SocketException) {
+                    if (!isActive) return@coroutineScope
+                    throw e
+                }
+                val buffer = ByteArray(BEACON_MAX_BYTES * 2) // room to see (and drop) oversize packets
+                while (isActive) {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    try {
+                        udpSocket.receive(packet)
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (e: SocketException) {
+                        if (!isActive) break
+                        throw e
+                    }
+                    val host = (packet.address as? Inet4Address)?.hostAddress ?: continue
+                    emit(Datagram(buffer.copyOf(packet.length), host))
+                }
+            } finally {
+                closer.cancel()
+            }
         }
     } finally {
-        socket.close()
-        lock.release()
+        closeQuietly { socket?.close() }
+        if (lock?.isHeld == true) closeQuietly { lock.release() }
     }
-}.flowOn(Dispatchers.IO)
+}.flowOn(ioDispatcher)
+
+private inline fun closeQuietly(action: () -> Unit) {
+    try {
+        action()
+    } catch (_: Exception) {
+        // Cleanup must not mask the primary failure or skip releasing sibling resources.
+    }
+}
+
+private fun acquireMulticastLock(wifi: WifiManager?): WifiManager.MulticastLock? {
+    if (wifi == null) return null
+    return try {
+        wifi.createMulticastLock("camx-discovery")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    } catch (_: SecurityException) {
+        null
+    }
+}

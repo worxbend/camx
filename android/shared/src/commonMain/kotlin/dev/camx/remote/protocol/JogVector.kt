@@ -4,8 +4,16 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+const val JOG_MIN = 0.025
+const val JOG_DEFAULT_DEAD_ZONE = 0.15
+
 /** Normalized jog speeds; each component is 0 or 0.025..1 in magnitude (firmware rule). */
 data class JogVector(val pan: Double, val tilt: Double) {
+    init {
+        require(isValidJogComponent(pan)) { "pan must be 0 or $JOG_MIN..1.0 in magnitude" }
+        require(isValidJogComponent(tilt)) { "tilt must be 0 or $JOG_MIN..1.0 in magnitude" }
+    }
+
     val isZero: Boolean get() = pan == 0.0 && tilt == 0.0
 
     fun distanceTo(other: JogVector): Double = maxOf(abs(pan - other.pan), abs(tilt - other.tilt))
@@ -21,7 +29,15 @@ data class JogVector(val pan: Double, val tilt: Double) {
  * Axis lock: a component under [axisLock] of the other is dropped, so a finger drifting off a
  * straight drag does not change the vector (the firmware must brake to change a running jog).
  */
-fun shapeJog(x: Double, y: Double, deadZone: Double = 0.15, axisLock: Double = 0.4): JogVector {
+fun shapeJog(
+    x: Double,
+    y: Double,
+    deadZone: Double = JOG_DEFAULT_DEAD_ZONE,
+    axisLock: Double = 0.4,
+): JogVector {
+    require(deadZone.isFinite() && deadZone in 0.0..<1.0) { "deadZone must be in [0.0, 1.0)" }
+    require(axisLock.isFinite() && axisLock >= 0.0) { "axisLock must be finite and non-negative" }
+    if (!x.isFinite() || !y.isFinite()) return JogVector.Zero
     val radius = hypot(x, y)
     if (radius <= deadZone) return JogVector.Zero
     val clamped = minOf(radius, 1.0)
@@ -31,7 +47,11 @@ fun shapeJog(x: Double, y: Double, deadZone: Double = 0.15, axisLock: Double = 0
     return JogVector(step(pan), step(tilt))
 }
 
-private fun step(value: Double): Double {
-    val snapped = (value.coerceIn(-1.0, 1.0) * 20).roundToInt() / 20.0
-    return if (abs(snapped) < 0.025) 0.0 else snapped
+private fun isValidJogComponent(component: Double): Boolean =
+    component.isFinite() && (component == 0.0 || abs(component) in JOG_MIN..1.0)
+
+private fun step(component: Double): Double {
+    val snapped = (component.coerceIn(-1.0, 1.0) * 20).roundToInt() / 20.0
+    // Normalizes sub-threshold values and -0.0 to positive 0.0.
+    return if (abs(snapped) < JOG_MIN) 0.0 else snapped
 }
