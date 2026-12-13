@@ -444,7 +444,10 @@ class CamxSession(
         if (previous == null || previous.epoch != next.epoch) return false
         if (next.resultCode == FirmwareCode.Stale) return false
         return when (command) {
-            null -> next.seq == (lastSentSeq ?: previous.seq)
+            // Once already known armed, an unreached non-Arm command (e.g. timed-out Disarm or
+            // Motion) leaves the camera at previous.seq while lastSentSeq holds the unreached
+            // sequence. Keep initial Arm verification strict (exact lastSentSeq) when !previous.armed.
+            null -> next.seq == lastSentSeq || (previous.armed && next.seq == previous.seq)
             Command.Arm, Command.Stop -> false
             else -> next.seq == lastSentSeq || next.seq == previous.seq
         }

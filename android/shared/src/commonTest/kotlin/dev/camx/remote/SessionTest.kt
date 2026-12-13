@@ -2201,4 +2201,182 @@ class SessionTest {
         assertFalse(isValidSpeedScale(Double.POSITIVE_INFINITY))
         assertFalse(isValidSpeedScale(Double.NEGATIVE_INFINITY))
     }
+
+    private suspend fun TestScope.startUnconfirmedArmedSession(
+        camera: FakeCamera,
+        dropExecutedReply: (op: String) -> Reply? = { null },
+    ): CamxSession {
+        var dropInitialArm = true
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val op = Json.parseToJsonElement(body).jsonObject.requireString("op")
+                val reply = camera.command(body)
+                if (op == "arm" && dropInitialArm) {
+                    dropInitialArm = false
+                    return Reply.Timeout
+                }
+                return dropExecutedReply(op) ?: reply
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertFalse(session.send(Command.Arm))
+        assertTrue(camera.armed)
+        assertEquals(1L, camera.seq)
+        advanceTimeBy(60)
+        assertTrue(assertNotNull(session.state.value.device).armed)
+        assertFalse(session.state.value.owned)
+        assertTrue(session.needsEmergencyStop())
+        return session
+    }
+
+    @Test
+    fun unreachedTimedOutOrFailedDisarmAfterUnconfirmedArmRetainsEmergencyStop() = runTest {
+        val failures = listOf(
+            Reply.Timeout,
+            Reply.Failed("Connection reset", FailureKind.Network),
+        )
+        for (failure in failures) {
+            val camera = FakeCamera(epoch = 100, seq = 0, armed = false)
+            val session = startUnconfirmedArmedSession(camera)
+
+            camera.scripted += failure
+            assertFalse(session.send(Command.Disarm))
+            assertTrue(camera.armed)
+            assertEquals(1L, camera.seq)
+
+            advanceTimeBy(60) // recovery refresh sees camera still armed at previous.seq (1)
+            assertFalse(session.state.value.owned)
+            assertTrue(
+                session.needsEmergencyStop(),
+                "unreached Disarm ($failure) must retain armUnconfirmed across refresh",
+            )
+
+            camera.log.clear()
+            session.onBackground()
+            runCurrent()
+            assertEquals(listOf("stop"), camera.ops)
+            assertTrue(camera.stopped)
+            assertFalse(session.needsEmergencyStop())
+        }
+    }
+
+    @Test
+    fun unreachedAndReachedTimedOutOrFailedMotionAfterUnconfirmedArmRetainsEmergencyStop() = runTest {
+        // 1. Unreached timed-out and failed Motion retain armUnconfirmed across refresh.
+        val unreachedFailures = listOf(
+            Reply.Timeout,
+            Reply.Failed("Connection reset", FailureKind.Network),
+        )
+        for (failure in unreachedFailures) {
+            val camera = FakeCamera(epoch = 150, seq = 0, armed = false)
+            val session = startUnconfirmedArmedSession(camera)
+
+            camera.scripted += failure
+            assertFalse(session.send(Command.Motion(0.5)))
+            assertEquals(1L, camera.seq)
+
+            advanceTimeBy(60) // recovery refresh observes seq == previous.seq (1), armed == true
+            assertTrue(
+                session.needsEmergencyStop(),
+                "unreached Motion ($failure) must retain armUnconfirmed across refresh",
+            )
+
+            camera.log.clear()
+            session.onBackground()
+            runCurrent()
+            assertEquals(listOf("stop"), camera.ops)
+            assertTrue(camera.stopped)
+            assertFalse(session.needsEmergencyStop())
+        }
+
+        // 2. Reached timed-out Motion advances camera to seq=2 and retains armUnconfirmed across refresh.
+        val reachedCamera = FakeCamera(epoch = 160, seq = 0, armed = false)
+        var dropMotionReply = true
+        val reachedSession = startUnconfirmedArmedSession(reachedCamera) { op ->
+            if (op == "motion" && dropMotionReply) {
+                dropMotionReply = false
+                Reply.Timeout
+            } else {
+                null
+            }
+        }
+
+        assertFalse(reachedSession.send(Command.Motion(0.5)))
+        assertEquals(2L, reachedCamera.seq)
+        assertEquals(0.5, reachedCamera.motion.speed)
+
+        advanceTimeBy(60) // recovery refresh observes seq == lastSentSeq (2), armed == true
+        assertEquals(0.5, assertNotNull(reachedSession.state.value.device).motion.speed)
+        assertFalse(reachedSession.state.value.owned)
+        assertTrue(
+            reachedSession.needsEmergencyStop(),
+            "reached timed-out Motion at lastSentSeq must retain armUnconfirmed",
+        )
+
+        reachedCamera.log.clear()
+        reachedSession.onBackground()
+        runCurrent()
+        assertEquals(listOf("stop"), reachedCamera.ops)
+        assertTrue(reachedCamera.stopped)
+        assertFalse(reachedSession.needsEmergencyStop())
+    }
+
+    @Test
+    fun unconfirmedArmClearsOnReachedDisarmForeignSeqOrForeignInitialArm() = runTest {
+        // 1. Reached timed-out Disarm disarms and rotates epoch -> recovery refresh clears armUnconfirmed.
+        val disarmCamera = FakeCamera(epoch = 200, seq = 0, armed = false)
+        var dropDisarmReply = true
+        val disarmSession = startUnconfirmedArmedSession(disarmCamera) { op ->
+            if (op == "disarm" && dropDisarmReply) {
+                dropDisarmReply = false
+                Reply.Timeout
+            } else {
+                null
+            }
+        }
+        assertFalse(disarmSession.send(Command.Disarm))
+        assertFalse(disarmCamera.armed)
+        assertEquals(201L, disarmCamera.epoch)
+        advanceTimeBy(60)
+        assertFalse(disarmSession.needsEmergencyStop(), "reached Disarm must clear armUnconfirmed")
+
+        // 2. Foreign controller advances seq past previous.seq (1) and lastSentSeq (2) -> clears armUnconfirmed.
+        val foreignSeqCamera = FakeCamera(epoch = 300, seq = 0, armed = false)
+        val foreignSeqSession = startUnconfirmedArmedSession(foreignSeqCamera)
+        foreignSeqCamera.scripted += Reply.Timeout
+        assertFalse(foreignSeqSession.send(Command.Motion(0.5))) // attempted seq=2, did not reach camera
+        foreignSeqCamera.seq = 3 // foreign controller advanced past both previous.seq and lastSentSeq
+        advanceTimeBy(60)
+        assertFalse(foreignSeqSession.needsEmergencyStop(), "foreign seq advance must clear armUnconfirmed")
+
+        // 3. Initial Arm (previous.armed == false) never reached camera and foreign controller armed at seq=2.
+        val foreignArmCamera = FakeCamera(epoch = 400, seq = 0, armed = false)
+        val foreignArmSession = session(foreignArmCamera)
+        foreignArmCamera.scripted += Reply.Timeout
+        assertFalse(foreignArmSession.send(Command.Arm)) // attempted seq=1, unreached
+        assertTrue(foreignArmSession.needsEmergencyStop())
+        foreignArmCamera.armed = true
+        foreignArmCamera.seq = 2
+        advanceTimeBy(60)
+        assertFalse(
+            foreignArmSession.needsEmergencyStop(),
+            "foreign Arm at a different seq while previous.armed == false must clear armUnconfirmed",
+        )
+
+        // 4. Initial Arm (previous.armed == false) never reached camera and state reports armed at previous.seq (0).
+        val sameSeqCamera = FakeCamera(epoch = 500, seq = 0, armed = false)
+        val sameSeqSession = session(sameSeqCamera)
+        sameSeqCamera.scripted += Reply.Timeout
+        assertFalse(sameSeqSession.send(Command.Arm)) // attempted seq=1, unreached
+        assertTrue(sameSeqSession.needsEmergencyStop())
+        sameSeqCamera.armed = true // seq remains 0 == previous.seq, not lastSentSeq (1)
+        advanceTimeBy(60)
+        assertFalse(
+            sameSeqSession.needsEmergencyStop(),
+            "initial unconfirmed Arm with previous.armed == false must require exact lastSentSeq match",
+        )
+    }
 }

@@ -1,6 +1,7 @@
 package dev.camx.remote.app
 
 import dev.camx.remote.client.CamxTransport
+import dev.camx.remote.client.FailureKind
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.Reply
 import dev.camx.remote.discovery.FoundDevice
@@ -8,6 +9,7 @@ import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.session.Link
+import dev.camx.remote.session.MSG_STOP_UNCONFIRMED
 import dev.camx.remote.session.friendlyResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -731,8 +733,13 @@ class CameraSessionControllerTest {
             assertEquals(1, stopRequests)
             assertEquals(listOf("stop-1-started"), events)
 
-            // Returning to foreground clears activeSessionStopJob, re-arms, and backgrounds again -> STOP #2.
+            // Returning to foreground clears activeSessionStopJob; recover via Disarm -> Reference -> Arm,
+            // then background again -> STOP #2.
             harness.controller.onForeground()
+            runCurrent()
+            harness.controller.send(Command.Disarm)
+            runCurrent()
+            harness.controller.send(Command.Reference(0.0, 0.0))
             runCurrent()
             harness.controller.send(Command.Arm)
             runCurrent()
@@ -869,6 +876,129 @@ class CameraSessionControllerTest {
             harness.controller.clear()
             runCurrent()
             assertTrue(collectorJob.isCompleted, "notices collector must terminate cleanly after clear()")
+        }
+    }
+
+    @Test
+    fun manualStopTimeoutRetainsStopLatchSoDisconnectRetriesAndClearAwaitsRetry() {
+        assertFailedStopRetriesOnTeardown(
+            firstStopReply = Reply.Timeout,
+            initialStop = CameraSessionController::stop,
+            teardown = { controller, stopRequests ->
+                controller.disconnect()
+                runCurrent()
+                assertEquals(2, stopRequests(), "disconnect() must retry emergency STOP after timed-out stop()")
+                assertNull(controller.activeSession.value)
+                controller.clear()
+            },
+        )
+    }
+
+    @Test
+    fun manualStopFailedRetainsStopLatchSoClearRetriesAndAwaitsBeforeOnClose() {
+        assertFailedStopRetriesOnTeardown(
+            firstStopReply = Reply.Failed("Network error", FailureKind.Network),
+            initialStop = CameraSessionController::stop,
+            teardown = { controller, _ -> controller.clear() },
+        )
+    }
+
+    @Test
+    fun onBackgroundStopTimeoutRetainsStopLatchSoClearRetriesAndAwaitsBeforeOnClose() {
+        assertFailedStopRetriesOnTeardown(
+            firstStopReply = Reply.Timeout,
+            initialStop = CameraSessionController::onBackground,
+            teardown = { controller, _ -> controller.clear() },
+        )
+    }
+
+    @Test
+    fun onBackgroundStopFailedRetainsStopLatchSoDisconnectRetriesAndClearAwaitsRetry() {
+        assertFailedStopRetriesOnTeardown(
+            firstStopReply = Reply.Failed("Network error", FailureKind.Network),
+            initialStop = CameraSessionController::onBackground,
+            teardown = { controller, stopRequests ->
+                controller.disconnect()
+                runCurrent()
+                assertEquals(
+                    2,
+                    stopRequests(),
+                    "disconnect() must retry emergency STOP after failed onBackground() STOP",
+                )
+                assertNull(controller.activeSession.value)
+                controller.clear()
+            },
+        )
+    }
+
+    private fun assertFailedStopRetriesOnTeardown(
+        firstStopReply: Reply,
+        initialStop: (CameraSessionController) -> Unit,
+        teardown: suspend TestScope.(CameraSessionController, () -> Int) -> Unit,
+    ) {
+        val events = mutableListOf<String>()
+        val retryStopGate = CompletableDeferred<Reply>()
+        var stopRequests = 0
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (parseFlatJsonObject(body)?.string("op") == "stop") {
+                    when (++stopRequests) {
+                        1 -> {
+                            events += "stop-1-failed"
+                            firstStopReply
+                        }
+                        else -> {
+                            events += "stop-2-started"
+                            val reply = retryStopGate.await()
+                            events += "stop-2-finished"
+                            reply
+                        }
+                    }
+                } else {
+                    null
+                }
+            }
+        }
+
+        runControllerTest(
+            transportFactory = { _, _ -> transport },
+            onClose = { events += "onClose" },
+        ) { harness ->
+            val notices = mutableListOf<String>()
+            val collectorJob = launch {
+                harness.controller.notices.collect { notices += it }
+            }
+            runCurrent()
+
+            harness.controller.open(sampleDevice(), "tok")
+            runCurrent()
+            harness.controller.send(Command.Arm)
+            runCurrent()
+            assertTrue(harness.controller.activeSession.value?.state?.owned == true)
+
+            // First STOP fails: activeSessionStopJob clears while stopPending keeps needsEmergencyStop() latched.
+            initialStop(harness.controller)
+            runCurrent()
+            assertEquals(1, stopRequests)
+            assertEquals(listOf("stop-1-failed"), events)
+            assertEquals(listOf(MSG_STOP_UNCONFIRMED), notices)
+
+            // Teardown must dispatch a fresh retry STOP and clear() must await it before invoking onClose().
+            teardown(harness.controller) { stopRequests }
+            runCurrent()
+            assertEquals(2, stopRequests, "teardown must dispatch a fresh retry STOP without duplicating")
+            assertNull(harness.controller.activeSession.value)
+            assertEquals(listOf("stop-1-failed", "stop-2-started"), events)
+            assertEquals(0, harness.closeCount(), "onClose() must wait for retry emergency STOP")
+
+            retryStopGate.complete(Reply.State(200, transport.snapshot(stopped = true)))
+            runCurrent()
+            assertEquals(
+                listOf("stop-1-failed", "stop-2-started", "stop-2-finished", "onClose"),
+                events,
+            )
+            assertEquals(1, harness.closeCount())
+            assertTrue(collectorJob.isCompleted)
         }
     }
 

@@ -453,7 +453,12 @@ private fun ManualAddCard(
             singleLine = true,
             isError = error,
             supportingText = if (error) {
-                { Text(IP_ERROR_TEXT) }
+                {
+                    Text(
+                        text = IP_ERROR_TEXT,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive },
+                    )
+                }
             } else {
                 null
             },

@@ -14,6 +14,7 @@ import kotlin.math.hypot
 import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -262,77 +263,328 @@ class RemoteUiHelpersTest {
     }
 
     @Test
-    fun resolveRemoteLayoutProtectsJogPadOnMediumWidthShortAndLargeFontWindows() {
-        // Compact phone windows stay single-column.
+    fun isWideRemoteWidthGuardsBoundaryAndNonFiniteValues() {
+        assertFalse(isWideRemoteWidth(599.dp))
+        assertTrue(isWideRemoteWidth(600.dp))
+        assertTrue(isWideRemoteWidth(840.dp))
+        assertFalse(isWideRemoteWidth(Dp.Unspecified))
+        assertFalse(isWideRemoteWidth(Dp.Infinity))
+    }
+
+    @Test
+    fun resolveRemoteLayoutSizesCompactPanelsAndWrapsNarrowControls() {
+        // 320dp phone: 280dp panel -> 2 preset columns and wrapped controls.
         assertEquals(
-            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 320.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+        // 340dp phone: 300dp panel -> 4 preset columns, but controls still wrap until 320dp panel width.
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 340.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+        // 360dp phone: 320dp panel -> 4 preset columns and single-row controls.
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 360.dp, heightDp = 800.dp, fontScale = 1.0f),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 599.dp, heightDp = 800.dp, fontScale = 1.0f),
         )
-
-        // Medium-wide windows (600..719 dp) use two panes but keep readout in the scrollable right pane.
+        // Horizontal insets reduce effective compact panel width; negative insets clamp to 0dp.
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
-            resolveRemoteLayout(widthDp = 600.dp, heightDp = 800.dp, fontScale = 1.0f),
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 360.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 40.dp),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 360.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = (-20).dp),
+        )
+    }
+
+    @Test
+    fun resolveRemoteLayoutSizesTwoPaneRightPanelWithHorizontalInsets() {
+        // 600dp two-pane: right pane is 297dp (0dp insets) and 257.4dp (72dp insets) -> 2 columns + wrapped controls.
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 600.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 0.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 600.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+
+        // 640dp two-pane: right pane is 319dp at 0dp insets (4 cols, wrap) and 279.4dp at 72dp insets (2 cols, wrap).
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 640.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 0.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 640.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+
+        // 680dp two-pane: 341dp at 0dp insets (4 cols, single row) vs 301.4dp at 72dp insets (4 cols, wrapped controls).
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 680.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 0.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 680.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 719.dp, heightDp = 800.dp, fontScale = 1.0f),
         )
+    }
 
-        // Wide landscape windows shorter than 680 dp keep readout in the right pane so JogPad is never crushed.
+    @Test
+    fun resolveRemoteLayoutProtectsJogPadOnWideShortLargeFontAndNonFiniteWindows() {
+        // Wide landscape windows shorter than 680dp keep readout in the right pane so JogPad is never crushed.
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = 420.dp, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 420.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 720.dp, heightDp = 679.dp, fontScale = 1.0f),
         )
 
-        // Tall-wide tablet windows at normal font scale place readout above JogPad in the left pane.
+        // Tall-wide tablet windows at normal font scale keep 4 columns and single-row controls even with 72dp insets.
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = true),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = true),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = 1.29f),
         )
-
-        // Large font scales push readout to the scrollable right pane even on tall-wide windows.
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
-            resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = 1.3f),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
+            resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
+        )
+
+        // Large font scales push readout to the scrollable right pane, wrap controls, and drop presets to 2 columns.
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 360.dp, heightDp = 800.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(widthDp = 720.dp, heightDp = 680.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = 1.5f),
         )
 
         // Unspecified or non-finite inputs fail conservatively.
         assertEquals(
-            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
             resolveRemoteLayout(widthDp = Dp.Unspecified, heightDp = 760.dp, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = false, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = false,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
             resolveRemoteLayout(widthDp = Dp.Infinity, heightDp = 760.dp, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = Dp.Unspecified, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 4,
+                wrapControlButtons = false,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = Dp.Infinity, fontScale = 1.0f),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = Float.NaN),
         )
         assertEquals(
-            RemoteLayoutSpec(isWide = true, readoutInLeftPane = false),
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = false,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
             resolveRemoteLayout(widthDp = 840.dp, heightDp = 760.dp, fontScale = Float.POSITIVE_INFINITY),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(
+                widthDp = 840.dp,
+                heightDp = 760.dp,
+                fontScale = 1.0f,
+                horizontalInsetsDp = Dp.Unspecified,
+            ),
+        )
+        assertEquals(
+            RemoteLayoutSpec(
+                isWide = true,
+                readoutInLeftPane = true,
+                presetColumns = 2,
+                wrapControlButtons = true,
+            ),
+            resolveRemoteLayout(
+                widthDp = 840.dp,
+                heightDp = 760.dp,
+                fontScale = 1.0f,
+                horizontalInsetsDp = Dp.Infinity,
+            ),
         )
     }
 
@@ -349,6 +601,19 @@ class RemoteUiHelpersTest {
         assertEquals(PresetTapMode.Disabled, resolvePresetTapMode(presetValid = false, canRecall = true, canEdit = false))
         assertEquals(PresetTapMode.SaveEmpty, resolvePresetTapMode(presetValid = false, canRecall = false, canEdit = true))
         assertEquals(PresetTapMode.Disabled, resolvePresetTapMode(presetValid = false, canRecall = false, canEdit = false))
+    }
+
+    @Test
+    fun resolvePresetColumnsForPanelSwitchesToTwoColumnsOnNarrowOrLargeFontPanels() {
+        assertEquals(4, resolvePresetColumnsForPanel(panelWidthDp = 300.dp, fontScale = 1.0f))
+        assertEquals(4, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = 1.29f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 299.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 500.dp, fontScale = 2.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = Dp.Unspecified, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = Dp.Infinity, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = Float.NaN))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = Float.POSITIVE_INFINITY))
     }
 
     @Test

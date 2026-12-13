@@ -32,7 +32,8 @@ import dev.camx.remote.protocol.Preset
 
 private const val PRESET_COLUMNS_WIDE = 4
 private const val PRESET_COLUMNS_COMPACT = 2
-private val COMPACT_PRESET_GRID_WIDTH = 340.dp
+private val COMPACT_PRESET_PANEL_WIDTH = 300.dp
+private val COMPACT_OUTER_HORIZONTAL_PADDING = 40.dp
 private val PRESET_ROWS_4_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_WIDE)
 private val PRESET_ROWS_2_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_COMPACT)
 private val EMPTY_PRESET = Preset()
@@ -55,12 +56,22 @@ internal fun resolvePresetTapMode(
     else -> PresetTapMode.Disabled
 }
 
-internal fun resolvePresetColumns(windowWidthDp: Dp, fontScale: Float): Int {
-    val useTwoColumns = !windowWidthDp.value.isFinite() ||
-        windowWidthDp < COMPACT_PRESET_GRID_WIDTH ||
+internal fun resolvePresetColumnsForPanel(panelWidthDp: Dp, fontScale: Float): Int {
+    // 300dp inside SectionCard's 40dp horizontal padding keeps 4-column tiles above the 48dp touch minimum.
+    val useTwoColumns = !panelWidthDp.value.isFinite() ||
+        panelWidthDp < COMPACT_PRESET_PANEL_WIDTH ||
         !fontScale.isFinite() ||
         fontScale >= LARGE_FONT_SCALE_THRESHOLD
     return if (useTwoColumns) PRESET_COLUMNS_COMPACT else PRESET_COLUMNS_WIDE
+}
+
+internal fun resolvePresetColumns(windowWidthDp: Dp, fontScale: Float): Int {
+    val panelWidthDp = if (windowWidthDp.value.isFinite()) {
+        (windowWidthDp - COMPACT_OUTER_HORIZONTAL_PADDING).coerceAtLeast(0.dp)
+    } else {
+        Dp.Unspecified
+    }
+    return resolvePresetColumnsForPanel(panelWidthDp = panelWidthDp, fontScale = fontScale)
 }
 
 /** Adaptive 4 × 2 (or 2 × 4 on narrow/large-font displays) preset grid. */
@@ -70,17 +81,22 @@ fun PresetGrid(
     onRecall: (Int) -> Unit,
     onEdit: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    columns: Int? = null,
 ) {
-    // Read container width directly instead of BoxWithConstraints to avoid subcomposition overhead.
-    val containerWidthPx = LocalWindowInfo.current.containerSize.width
-    val density = LocalDensity.current
-    val columns = with(density) {
-        resolvePresetColumns(
-            windowWidthDp = containerWidthPx.toDp(),
-            fontScale = fontScale,
-        )
+    val resolvedColumns = if (columns != null) {
+        columns
+    } else {
+        // Fallback for standalone callers; reads container width directly to avoid BoxWithConstraints subcomposition.
+        val containerWidthPx = LocalWindowInfo.current.containerSize.width
+        val density = LocalDensity.current
+        with(density) {
+            resolvePresetColumns(
+                windowWidthDp = containerWidthPx.toDp(),
+                fontScale = fontScale,
+            )
+        }
     }
-    val rows = if (columns == PRESET_COLUMNS_COMPACT) PRESET_ROWS_2_COL else PRESET_ROWS_4_COL
+    val rows = if (resolvedColumns <= PRESET_COLUMNS_COMPACT) PRESET_ROWS_2_COL else PRESET_ROWS_4_COL
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (rowSlots in rows) {

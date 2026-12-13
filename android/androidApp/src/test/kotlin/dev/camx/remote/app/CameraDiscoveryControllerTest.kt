@@ -115,10 +115,14 @@ class CameraDiscoveryControllerTest {
 
     @Test
     fun beaconBurstPastSixtyFourDropsOldestCleanlyWithoutBlocking() {
-        val totalBurst = MAX_DISCOVERED_DEVICES + 16
+        // Strictly exceeds buffer(64) + flowOn(64) = 128 so SUSPEND or a missing buffer blocks upstream.
+        val totalBurst = MAX_DISCOVERED_DEVICES * 2 + 16
         val defaultScheduler = TestCoroutineScheduler()
-        val expectedNewestIds = (16 until totalBurst).map(::cameraId).toSet()
-        val expectedDroppedIds = (0 until 16).map(::cameraId).toSet()
+        val droppedCount = totalBurst - MAX_DISCOVERED_DEVICES
+        val expectedNewestIds = (droppedCount until totalBurst).map(::cameraId).toSet()
+        val expectedDroppedIds = (0 until droppedCount).map(::cameraId).toSet()
+        var upstreamCompleted = false
+        var clockReads = 0
 
         runDiscoveryTest(
             beaconFlowProvider = {
@@ -126,18 +130,39 @@ class CameraDiscoveryControllerTest {
                     for (index in 0 until totalBurst) {
                         emit(sampleBeacon(cameraId(index), "cam-$index", cameraHost(index)))
                     }
+                    upstreamCompleted = true
                 }
             },
             defaultScheduler = defaultScheduler,
+            onClockRead = { clockReads++ },
         ) { controller ->
             controller.start()
             runCurrent()
+            val clockReadsBeforeDrain = clockReads
 
-            // Drain upstream burst on defaultDispatcher and downstream registry collection on parentScope.
+            // Run only defaultDispatcher while parentScope stays paused: DROP_OLDEST must never suspend upstream.
+            defaultScheduler.runCurrent()
+            assertTrue(
+                upstreamCompleted,
+                "DROP_OLDEST buffer must let upstream finish all $totalBurst beacons while parentScope is paused",
+            )
+            assertEquals(
+                clockReadsBeforeDrain,
+                clockReads,
+                "downstream collector must stay paused before parentScope drains",
+            )
+            assertTrue(controller.uiState.value.devices.isEmpty())
+
+            // Drain downstream registry updates without advancing virtual time (no freshness ticks).
             repeat(3) {
-                defaultScheduler.runCurrent()
                 runCurrent()
+                defaultScheduler.runCurrent()
             }
+            val clockReadsDuringDrain = clockReads - clockReadsBeforeDrain
+            assertTrue(
+                clockReadsDuringDrain in MAX_DISCOVERED_DEVICES until totalBurst,
+                "DROP_OLDEST must drop excess beacons before registry.onBeacon; saw $clockReadsDuringDrain clock reads for $totalBurst beacons",
+            )
 
             val discoveredKeys = controller.uiState.value.devices.map { it.key }.toSet()
             assertEquals(MAX_DISCOVERED_DEVICES, discoveredKeys.size)

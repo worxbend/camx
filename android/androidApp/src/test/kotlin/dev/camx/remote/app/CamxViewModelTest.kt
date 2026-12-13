@@ -13,6 +13,7 @@ import dev.camx.remote.app.ui.RemoteAction
 import dev.camx.remote.app.ui.RemoteRouteState
 import dev.camx.remote.app.ui.SIGNAL_FADING_MS
 import dev.camx.remote.client.CamxTransport
+import dev.camx.remote.client.MAX_COMMAND_BYTES
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.Reply
 import dev.camx.remote.discovery.BEACON_EXPIRY_MS
@@ -23,11 +24,17 @@ import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.DeviceState
 import dev.camx.remote.protocol.FirmwareCode
+import dev.camx.remote.protocol.JOG_MIN
 import dev.camx.remote.protocol.JogVector
+import dev.camx.remote.protocol.MAX_SEQ
+import dev.camx.remote.protocol.MotionScales
 import dev.camx.remote.protocol.PRESET_SLOTS
+import dev.camx.remote.protocol.Preset
 import dev.camx.remote.protocol.SPEED_SCALE_MAX
 import dev.camx.remote.protocol.SPEED_SCALE_MIN
+import dev.camx.remote.protocol.isValidPresetName
 import dev.camx.remote.session.Link
+import dev.camx.remote.session.MSG_UNAUTHORIZED
 import dev.camx.remote.session.friendlyResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -59,6 +66,7 @@ import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -331,12 +339,16 @@ class CamxViewModelTest {
             assertTrue(centerCancelled, "backgrounding must cancel in-flight send()")
             assertTrue(transport.stopped, "backgrounding while armed must send emergency STOP")
 
-            // Return to foreground: session restarts and command scope is re-established.
+            // Return to foreground: session restarts and requires real firmware recovery (Disarm -> Reference -> Arm).
             transport.onCommand = null
-            transport.stopped = false
             harness.lifecycle.moveToStart()
             runCurrent()
             assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
+            assertTrue(harness.vm.activeSession.value?.state?.device?.stopped == true)
+            harness.vm.send(Command.Disarm)
+            runCurrent()
+            harness.vm.send(Command.Reference(0.0, 0.0))
+            runCurrent()
             harness.vm.send(Command.Arm)
             runCurrent()
             assertTrue(harness.vm.activeSession.value?.state?.owned == true)
@@ -1717,19 +1729,41 @@ class CamxViewModelTest {
             assertEquals(device, harness.vm.tokenRequest.value)
             harness.vm.dismissToken()
 
+            val messages = mutableListOf<String>()
+            val collector = backgroundScope.launch {
+                harness.vm.effects.collect { effect ->
+                    if (effect is CamxUiEffect.ShowMessage) messages += effect.text
+                }
+            }
+            runCurrent()
+
             harness.vm.onRemoteAction(RemoteAction.SetReference(10.0, -5.0))
             harness.vm.onRemoteAction(RemoteAction.Arm)
             harness.vm.onRemoteAction(RemoteAction.Center)
             harness.vm.onRemoteAction(RemoteAction.SetSpeed(0.5))
             runCurrent()
-            assertTrue(sentBodies.any { it.contains("\"reference\"") })
+            val parsedInitial = sentBodies.map { assertNotNull(parseFlatJsonObject(it), "invalid JSON: $it") }
+            val referenceCmd = assertNotNull(parsedInitial.firstOrNull { it.string("op") == "reference" })
+            assertEquals(10.0, referenceCmd.double("pan"))
+            assertEquals(-5.0, referenceCmd.double("tilt"))
+            assertTrue(parsedInitial.any { it.string("op") == "arm" })
             assertTrue(harness.vm.activeSession.value?.state?.owned == true)
-            assertTrue(sentBodies.any { it.contains("\"center\"") })
-            assertTrue(sentBodies.any { it.contains("\"motion\"") })
+            assertTrue(parsedInitial.any { it.string("op") == "center" })
+            assertEquals(0.0, transport.panDegrees)
+            assertEquals(0.0, transport.tiltDegrees)
+            val motionCmd = assertNotNull(parsedInitial.firstOrNull { it.string("op") == "motion" })
+            assertEquals(0.5, motionCmd.double("speed"))
+            assertEquals(0.5, harness.vm.activeSession.value?.state?.device?.motion?.speed)
 
             harness.vm.onRemoteAction(RemoteAction.Jog(JogVector(0.5, 0.0)))
             advanceTimeBy(200)
             assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
+            val activeJogCmd = assertNotNull(
+                sentBodies.mapNotNull(::parseFlatJsonObject)
+                    .lastOrNull { it.string("op") == "jog" },
+            )
+            assertEquals(0.5, activeJogCmd.double("pan"))
+            assertEquals(0.0, activeJogCmd.double("tilt"))
 
             harness.vm.onRemoteAction(RemoteAction.Jog(JogVector.Zero))
             advanceTimeBy(100)
@@ -1740,7 +1774,12 @@ class CamxViewModelTest {
             harness.vm.onRemoteAction(RemoteAction.Nudge(JogVector(-0.5, 0.0)))
             advanceTimeBy(400)
             assertTrue(harness.vm.activeSession.value?.state?.jogActive == true)
-            assertTrue(sentBodies.any { it.contains("-0.5") })
+            val nudgeJogCmd = assertNotNull(
+                sentBodies.mapNotNull(::parseFlatJsonObject)
+                    .lastOrNull { it.string("op") == "jog" },
+            )
+            assertEquals(-0.5, nudgeJogCmd.double("pan"))
+            assertEquals(0.0, nudgeJogCmd.double("tilt"))
 
             harness.vm.onRemoteAction(RemoteAction.Stop)
             runCurrent()
@@ -1754,6 +1793,8 @@ class CamxViewModelTest {
             runCurrent()
             assertNull(harness.vm.activeDevice.value)
             assertNull(harness.vm.remoteRouteState.value)
+            assertTrue(messages.isEmpty(), "valid remote actions must not trigger error notices: $messages")
+            collector.cancel()
         }
     }
 
@@ -1793,13 +1834,30 @@ class CamxViewModelTest {
             runCurrent()
             assertTrue(sentBodies.isEmpty(), "invalid inputs must not send commands")
 
-            harness.vm.onRemoteAction(RemoteAction.RecallPreset(0))
+            val messages = mutableListOf<String>()
+            val collector = backgroundScope.launch {
+                harness.vm.effects.collect { effect ->
+                    if (effect is CamxUiEffect.ShowMessage) messages += effect.text
+                }
+            }
+            runCurrent()
+
             harness.vm.onRemoteAction(RemoteAction.SavePreset(1, "Wide"))
+            harness.vm.onRemoteAction(RemoteAction.RecallPreset(1))
             harness.vm.onRemoteAction(RemoteAction.ClearPreset(1))
             runCurrent()
-            assertTrue(sentBodies.any { it.contains("\"preset_move\"") })
-            assertTrue(sentBodies.any { it.contains("\"preset_save\"") })
-            assertTrue(sentBodies.any { it.contains("\"preset_clear\"") })
+
+            val parsedPresets = sentBodies.map { assertNotNull(parseFlatJsonObject(it), "invalid JSON: $it") }
+            val saveCmd = assertNotNull(parsedPresets.firstOrNull { it.string("op") == "preset_save" })
+            assertEquals(1L, saveCmd.long("slot"))
+            assertEquals("Wide", saveCmd.string("name"))
+            val moveCmd = assertNotNull(parsedPresets.firstOrNull { it.string("op") == "preset_move" })
+            assertEquals(1L, moveCmd.long("slot"))
+            val clearCmd = assertNotNull(parsedPresets.firstOrNull { it.string("op") == "preset_clear" })
+            assertEquals(1L, clearCmd.long("slot"))
+            assertFalse(transport.presets[1].valid)
+            assertTrue(messages.isEmpty(), "valid preset sequence must not produce firmware errors: $messages")
+            collector.cancel()
         }
     }
 
@@ -1985,6 +2043,166 @@ class CamxViewModelTest {
         }
     }
 
+    @Test
+    fun unauthorizedTokenRecoveryReplacesSessionAndStopsArmedCameraOnTokenRotation() {
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        val unauthorizedTransport = object : CamxTransport {
+            override suspend fun readState(): Reply = Reply.Unauthorized
+            override suspend fun command(body: String): Reply = Reply.Unauthorized
+        }
+        val freshTransport = ScriptedTransport()
+        val rotatedTransport = ScriptedTransport()
+
+        runVmTest(
+            initialTokens = mapOf(device.key to "stale-token"),
+            transportFactory = { _, token ->
+                when (token) {
+                    "fresh-token" -> freshTransport
+                    "rotated-token" -> rotatedTransport
+                    else -> unauthorizedTransport
+                }
+            },
+        ) { harness ->
+            val messages = mutableListOf<String>()
+            val collector = backgroundScope.launch {
+                harness.vm.effects.collect { effect ->
+                    if (effect is CamxUiEffect.ShowMessage) messages += effect.text
+                }
+            }
+            runCurrent()
+
+            harness.vm.connect(device)
+            runCurrent()
+            assertEquals(device, harness.vm.activeDevice.value)
+            assertEquals(Link.Unauthorized, harness.vm.activeSession.value?.state?.link)
+            assertTrue(harness.vm.remoteRouteState.value?.uiModel?.showUnauthorizedBanner == true)
+            assertEquals(listOf(MSG_UNAUTHORIZED), messages)
+            assertNull(harness.vm.tokenRequest.value)
+
+            harness.vm.onRemoteAction(RemoteAction.RequestToken)
+            assertEquals(device, harness.vm.tokenRequest.value)
+
+            harness.vm.submitToken(device, "fresh-token")
+            runCurrent()
+            assertNull(harness.vm.tokenRequest.value)
+            assertEquals("fresh-token", harness.tokens.tokens[device.key])
+            assertEquals(device, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
+            assertFalse(harness.vm.remoteRouteState.value?.uiModel?.showUnauthorizedBanner == true)
+
+            // Replacing an armed same-device session via submitToken() must issue emergency STOP on the prior session.
+            harness.vm.send(Command.Arm)
+            runCurrent()
+            assertTrue(harness.vm.activeSession.value?.state?.owned == true)
+
+            harness.vm.onRemoteAction(RemoteAction.RequestToken)
+            assertEquals(device, harness.vm.tokenRequest.value)
+            harness.vm.submitToken(device, "rotated-token")
+            runCurrent()
+
+            assertTrue(
+                freshTransport.stopped,
+                "replacing an armed session via submitToken() must send emergency STOP to the prior session",
+            )
+            assertNull(harness.vm.tokenRequest.value)
+            assertEquals("rotated-token", harness.tokens.tokens[device.key])
+            assertEquals(device, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
+            assertFalse(harness.vm.activeSession.value?.state?.owned == true)
+            collector.cancel()
+        }
+    }
+
+    @Test
+    fun forgetSerializedBeforeSubsequentConnectOpensTokenDialogInsteadOfUsingDeletedToken() {
+        val manual = FoundDevice.manual("192.168.1.50", 8080)
+        val removeGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        runVmTest(
+            initialSaved = listOf("192.168.1.50" to 8080),
+            initialTokens = mapOf(manual.key to "deleted-token"),
+        ) { harness ->
+            harness.saved.deferredRemove["192.168.1.50" to 8080] = removeGate
+            harness.saved.onRemove = { events += "saved-remove" }
+            harness.tokens.onRemove = { events += "token-remove" }
+            harness.tokens.onGet = { events += "token-get" }
+
+            // forget() acquires storageMutex and suspends inside savedCameras.remove.
+            harness.vm.forget(manual)
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            // connect() arrives before forget()'s trailing tokenRepository.remove executes.
+            harness.vm.connect(manual)
+            runCurrent()
+            assertTrue(events.isEmpty(), "connect() must wait behind storageMutex until forget() finishes")
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.tokenRequest.value)
+
+            removeGate.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("saved-remove", "token-remove", "token-get"), events)
+            assertTrue(harness.saved.addresses.value.isEmpty())
+            assertNull(harness.tokens.tokens[manual.key])
+            assertNull(harness.vm.activeDevice.value, "connect() must not open a session with a deleted token")
+            assertNull(harness.vm.activeSession.value)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertEquals(manual, harness.vm.tokenRequest.value)
+        }
+    }
+
+    @Test
+    fun addManualSerializedBeforeForgetRemovesCameraCleanlyAndExistingTokenConnectsDirectly() {
+        val manualForgotten = FoundDevice.manual("192.168.1.50", 8080)
+        val manualWithToken = FoundDevice.manual("192.168.1.60", 80)
+        val addGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        runVmTest(
+            initialTokens = mapOf(
+                manualForgotten.key to "stale-manual-token",
+                manualWithToken.key to "existing-valid-token",
+            ),
+        ) { harness ->
+            harness.saved.deferredAdd["192.168.1.50" to 8080] = addGate
+            harness.saved.onAdd = { events += "saved-add" }
+            harness.saved.onRemove = { events += "saved-remove" }
+            harness.tokens.onRemove = { events += "token-remove" }
+
+            // addManual() holds storageMutex inside savedCameras.add while forget() arrives.
+            assertTrue(harness.vm.addManual("192.168.1.50:8080"))
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            harness.vm.forget(manualForgotten)
+            runCurrent()
+            assertTrue(events.isEmpty(), "forget() must wait behind storageMutex while addManual() persists")
+
+            addGate.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("saved-add", "saved-remove", "token-remove"), events)
+            assertTrue(harness.saved.addresses.value.isEmpty(), "forgotten camera must not reappear")
+            assertTrue(harness.vm.discoverUiState.value.devices.isEmpty())
+            assertNull(harness.tokens.tokens[manualForgotten.key])
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.tokenRequest.value)
+
+            // addManual() with an existing valid stored token connects directly without opening tokenRequest.
+            val tokenRequestEmissions = mutableListOf<FoundDevice?>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                harness.vm.tokenRequest.collect { tokenRequestEmissions += it }
+            }
+
+            assertTrue(harness.vm.addManual("192.168.1.60"))
+            runCurrent()
+            assertEquals(listOf("192.168.1.60" to 80), harness.saved.addresses.value)
+            assertEquals(listOf<FoundDevice?>(null), tokenRequestEmissions)
+            assertEquals(manualWithToken, harness.vm.activeDevice.value)
+            assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
+        }
+    }
+
     private data class VmHarness(
         val vm: CamxViewModel,
         val tokens: FakeTokenRepository,
@@ -2005,6 +2223,7 @@ private class FakeTokenRepository(
     var failNextGet: IOException? = null
     var failNextPut: IOException? = null
     var failNextRemove: IOException? = null
+    var onGet: (() -> Unit)? = null
     var onPut: (() -> Unit)? = null
     var onRemove: (() -> Unit)? = null
 
@@ -2014,6 +2233,7 @@ private class FakeTokenRepository(
             throw it
         }
         deferredGet.remove(deviceKey)?.let { return it.await() }
+        onGet?.invoke()
         return tokens[deviceKey]
     }
 
@@ -2043,9 +2263,11 @@ private class FakeSavedCameraRepository(
     initial: List<Pair<String, Int>> = emptyList(),
 ) : SavedCameraRepository {
     override val addresses = MutableStateFlow(initial)
+    val deferredAdd = mutableMapOf<Pair<String, Int>, CompletableDeferred<Unit>>()
     val deferredRemove = mutableMapOf<Pair<String, Int>, CompletableDeferred<Unit>>()
     var failNextAdd: IOException? = null
     var failNextRemove: IOException? = null
+    var onAdd: (() -> Unit)? = null
     var onRemove: (() -> Unit)? = null
 
     override suspend fun add(host: String, port: Int) {
@@ -2053,6 +2275,8 @@ private class FakeSavedCameraRepository(
             failNextAdd = null
             throw it
         }
+        deferredAdd.remove(host to port)?.await()
+        onAdd?.invoke()
         val pair = host to port
         if (pair !in addresses.value) {
             addresses.value = addresses.value + pair
@@ -2104,6 +2328,141 @@ private class FakeLifecycle(initialState: State) : Lifecycle() {
     }
 }
 
+internal sealed interface FlatJsonValue {
+    data class Str(val value: String) : FlatJsonValue
+    data class Num(val raw: String) : FlatJsonValue
+    data class Bool(val value: Boolean) : FlatJsonValue
+}
+
+internal class FlatJsonObject(
+    private val fields: Map<String, FlatJsonValue>,
+) {
+    val keys: Set<String> get() = fields.keys
+
+    operator fun contains(key: String): Boolean = key in fields
+    fun string(key: String): String? = (fields[key] as? FlatJsonValue.Str)?.value
+    fun long(key: String): Long? = (fields[key] as? FlatJsonValue.Num)?.raw?.toLongOrNull()
+    fun double(key: String): Double? =
+        (fields[key] as? FlatJsonValue.Num)?.raw?.toDoubleOrNull()?.takeIf(Double::isFinite)
+    fun boolean(key: String): Boolean? = (fields[key] as? FlatJsonValue.Bool)?.value
+}
+
+/** Parses one flat firmware API v1 JSON object (no nesting, escapes, nulls, or duplicate keys). */
+internal fun parseFlatJsonObject(body: String): FlatJsonObject? {
+    if (body.isEmpty() || body.encodeToByteArray().size > MAX_COMMAND_BYTES || '\\' in body) {
+        return null
+    }
+    return FlatJsonParser(body).parseObject()
+}
+
+private class FlatJsonParser(private val text: String) {
+    private var index = 0
+
+    fun parseObject(): FlatJsonObject? {
+        skipWhitespace()
+        if (!consumeChar('{')) return null
+        skipWhitespace()
+        val fields = linkedMapOf<String, FlatJsonValue>()
+        if (consumeChar('}')) {
+            skipWhitespace()
+            return if (index == text.length) FlatJsonObject(fields) else null
+        }
+        while (true) {
+            if (!parseFieldInto(fields)) return null
+            skipWhitespace()
+            if (consumeChar('}')) break
+            if (!consumeChar(',')) return null
+            skipWhitespace()
+        }
+        skipWhitespace()
+        return if (index == text.length) FlatJsonObject(fields) else null
+    }
+
+    private fun parseFieldInto(fields: MutableMap<String, FlatJsonValue>): Boolean {
+        if (fields.size >= MAX_FLAT_JSON_FIELDS) return false
+        val key = parseString() ?: return false
+        if (key in fields) return false
+        skipWhitespace()
+        if (!consumeChar(':')) return false
+        skipWhitespace()
+        val value = parsePrimitive() ?: return false
+        fields[key] = value
+        return true
+    }
+
+    private fun parsePrimitive(): FlatJsonValue? {
+        if (index >= text.length) return null
+        return when (text[index]) {
+            '"' -> parseString()?.let(FlatJsonValue::Str)
+            't', 'f' -> parseBoolean()
+            '-', in '0'..'9' -> parseNumber()
+            else -> null
+        }
+    }
+
+    private fun parseString(): String? {
+        if (!consumeChar('"')) return null
+        val start = index
+        while (index < text.length) {
+            val ch = text[index]
+            if (ch == '"') {
+                val content = text.substring(start, index)
+                index++
+                return content
+            }
+            if (ch < ' ' || ch == '\\') return null
+            index++
+        }
+        return null
+    }
+
+    private fun parseBoolean(): FlatJsonValue.Bool? = when {
+        text.startsWith("true", index) && isTokenBoundary(index + 4) -> {
+            index += 4
+            FlatJsonValue.Bool(true)
+        }
+        text.startsWith("false", index) && isTokenBoundary(index + 5) -> {
+            index += 5
+            FlatJsonValue.Bool(false)
+        }
+        else -> null
+    }
+
+    private fun parseNumber(): FlatJsonValue.Num? {
+        val start = index
+        while (index < text.length && text[index] in NUMBER_CHARS) {
+            index++
+        }
+        if (index == start || !isTokenBoundary(index)) return null
+        val raw = text.substring(start, index)
+        if (!NUMBER_PATTERN.matches(raw)) return null
+        val parsed = raw.toDoubleOrNull() ?: return null
+        return if (parsed.isFinite()) FlatJsonValue.Num(raw) else null
+    }
+
+    private fun isTokenBoundary(pos: Int): Boolean =
+        pos >= text.length || text[pos] == ',' || text[pos] == '}' || text[pos].isJsonWhitespace()
+
+    private fun skipWhitespace() {
+        while (index < text.length && text[index].isJsonWhitespace()) index++
+    }
+
+    private fun consumeChar(expected: Char): Boolean {
+        if (index >= text.length || text[index] != expected) return false
+        index++
+        return true
+    }
+
+    private fun Char.isJsonWhitespace(): Boolean =
+        this == ' ' || this == '\t' || this == '\r' || this == '\n'
+
+    private companion object {
+        const val MAX_FLAT_JSON_FIELDS = 24
+        const val NUMBER_CHARS = "-+0123456789.eE"
+        val NUMBER_PATTERN = Regex("^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$")
+    }
+}
+
 internal class ScriptedTransport : CamxTransport {
     var epoch = 100L
     var seq = 0L
@@ -2112,51 +2471,40 @@ internal class ScriptedTransport : CamxTransport {
     var stopped = false
     var moving = false
     var jogging = false
+    var panDegrees = 0.0
+    var tiltDegrees = 0.0
+    var settingsDirty = false
+    var motion: MotionScales = MotionScales()
+    val presets: MutableList<Preset> = MutableList(PRESET_SLOTS) { Preset() }
     var onCommand: (suspend (String) -> Reply?)? = null
+
+    private var jogVector: Pair<Double, Double> = ZERO_JOG
 
     override suspend fun readState(): Reply = Reply.State(200, snapshot())
 
     override suspend fun command(body: String): Reply {
         onCommand?.invoke(body)?.let { return it }
-        return when {
-            body.contains("\"stop\"") -> {
-                stopped = true
-                jogging = false
-                moving = false
-                epoch++
-                seq = 0
-                Reply.State(200, snapshot())
-            }
-            body.contains("\"arm\"") -> {
-                seq++
-                armed = true
-                Reply.State(200, snapshot())
-            }
-            body.contains("\"disarm\"") -> {
-                armed = false
-                referenced = false
-                jogging = false
-                moving = false
-                epoch++
-                seq = 0
-                Reply.State(200, snapshot())
-            }
-            body.contains("\"jog\"") -> {
-                seq++
-                val isZero = body.contains("\"pan\":0.0,\"tilt\":0.0")
-                jogging = !isZero
-                moving = true
-                Reply.State(200, snapshot())
-            }
-            else -> {
-                seq++
-                Reply.State(200, snapshot())
-            }
+        val json = parseFlatJsonObject(body) ?: return reply(400, "invalid")
+        val op = json.string("op") ?: return reply(400, "invalid")
+        val allowedKeys = ALLOWED_KEYS[op] ?: return reply(400, "invalid")
+        if (!json.keys.all { it in allowedKeys }) return reply(400, "invalid")
+        if (op == "stop") return applyStop()
+
+        val commandEpoch = json.long("epoch") ?: return reply(400, "invalid")
+        val commandSeq = json.long("seq") ?: return reply(400, "invalid")
+        if (commandEpoch !in 0L..MAX_SEQ || commandSeq !in 1L..MAX_SEQ) {
+            return reply(400, "invalid")
         }
+        if (commandEpoch != epoch || commandSeq <= seq) {
+            return reply(409, "stale")
+        }
+        seq = commandSeq
+        return dispatchOp(op, json)
     }
 
-    fun snapshot(stopped: Boolean = this.stopped) = DeviceState(
+    fun snapshot(stopped: Boolean = this.stopped, result: String = "ok") = DeviceState(
         apiMinor = 1,
+        result = result,
         epoch = epoch,
         seq = seq,
         armed = armed,
@@ -2164,9 +2512,222 @@ internal class ScriptedTransport : CamxTransport {
         stopped = stopped,
         moving = moving,
         jogging = jogging,
+        settingsDirty = settingsDirty,
+        motion = motion,
         axes = listOf(
-            Axis(0.0, minimum = -170.0, maximum = 170.0),
-            Axis(0.0, minimum = -30.0, maximum = 50.0),
+            Axis(panDegrees, minimum = PAN_MIN, maximum = PAN_MAX),
+            Axis(tiltDegrees, minimum = TILT_MIN, maximum = TILT_MAX),
         ),
+        presets = presets.toList(),
     )
+
+    private fun dispatchOp(op: String, json: FlatJsonObject): Reply = when (op) {
+        "reference" -> applyReference(json)
+        "arm" -> applyArm()
+        "disarm" -> applyDisarm()
+        "heartbeat" -> ok {}
+        "jog" -> applyJog(json)
+        "center" -> applyCenter(json)
+        "preset_move" -> applyPresetMove(json)
+        "preset_save" -> applyPresetSave(json)
+        "preset_clear" -> applyPresetClear(json)
+        "motion" -> applyMotion(json)
+        else -> reply(400, "invalid")
+    }
+
+    private fun applyStop(): Reply = ok {
+        stopped = true
+        jogging = false
+        jogVector = ZERO_JOG
+        moving = false
+        rotate()
+    }
+
+    private fun applyReference(json: FlatJsonObject): Reply {
+        if (armed) return reply(409, "busy")
+        val pan = json.double("pan") ?: return reply(400, "invalid")
+        val tilt = json.double("tilt") ?: return reply(400, "invalid")
+        if (pan !in PAN_MIN..PAN_MAX || tilt !in TILT_MIN..TILT_MAX) {
+            return reply(400, "range")
+        }
+        return ok {
+            panDegrees = pan
+            tiltDegrees = tilt
+            referenced = true
+            stopped = false
+            rotate()
+        }
+    }
+
+    private fun applyArm(): Reply = when {
+        stopped -> reply(409, "stopped")
+        armed -> reply(409, "busy")
+        !referenced -> reply(409, "not_referenced")
+        else -> ok { armed = true }
+    }
+
+    private fun applyDisarm(): Reply = ok {
+        armed = false
+        referenced = false
+        jogging = false
+        jogVector = ZERO_JOG
+        moving = false
+        settingsDirty = false
+        rotate()
+    }
+
+    private fun applyJog(json: FlatJsonObject): Reply {
+        if (stopped) return reply(409, "stopped")
+        if (!armed) return reply(409, "not_armed")
+        val pan = json.double("pan") ?: return reply(400, "invalid")
+        val tilt = json.double("tilt") ?: return reply(400, "invalid")
+        if (!isValidJogComponent(pan) || !isValidJogComponent(tilt)) {
+            return reply(400, "range")
+        }
+        val requested = pan to tilt
+        return when {
+            requested == ZERO_JOG -> ok {
+                val wasActive = moving || jogging
+                jogging = false
+                jogVector = ZERO_JOG
+                moving = wasActive
+            }
+            jogging && requested == jogVector -> ok {}
+            moving || jogging -> reply(409, "busy")
+            else -> ok {
+                jogging = true
+                jogVector = requested
+                moving = true
+            }
+        }
+    }
+
+    private fun applyCenter(json: FlatJsonObject): Reply {
+        validateOptionalMoveOptions(json)?.let { return it }
+        return when {
+            stopped -> reply(409, "stopped")
+            !armed -> reply(409, "not_armed")
+            moving || jogging -> reply(409, "busy")
+            else -> ok {
+                panDegrees = 0.0
+                tiltDegrees = 0.0
+            }
+        }
+    }
+
+    private fun applyPresetMove(json: FlatJsonObject): Reply {
+        val slot = json.validSlot() ?: return reply(400, "invalid")
+        validateOptionalMoveOptions(json)?.let { return it }
+        val preset = presets[slot]
+        if (!preset.valid) return reply(400, "invalid")
+        return when {
+            stopped -> reply(409, "stopped")
+            !armed -> reply(409, "not_armed")
+            moving || jogging -> reply(409, "busy")
+            else -> ok {
+                panDegrees = preset.pan
+                tiltDegrees = preset.tilt
+            }
+        }
+    }
+
+    private fun applyPresetSave(json: FlatJsonObject): Reply {
+        val slot = json.validSlot() ?: return reply(400, "invalid")
+        val name = if ("name" in json) {
+            json.string("name") ?: return reply(400, "invalid")
+        } else {
+            presets[slot].name
+        }
+        if (!isValidPresetName(name)) return reply(400, "invalid")
+        return when {
+            !referenced -> reply(409, "not_referenced")
+            moving || jogging -> reply(409, "busy")
+            else -> ok {
+                presets[slot] = Preset(valid = true, pan = panDegrees, tilt = tiltDegrees, name = name)
+                if (armed) settingsDirty = true
+            }
+        }
+    }
+
+    private fun applyPresetClear(json: FlatJsonObject): Reply {
+        val slot = json.validSlot() ?: return reply(400, "invalid")
+        return ok {
+            presets[slot] = Preset()
+            if (armed) settingsDirty = true
+        }
+    }
+
+    private fun applyMotion(json: FlatJsonObject): Reply {
+        if ("speed" !in json && "accel" !in json && "jerk" !in json) {
+            return reply(400, "invalid")
+        }
+        val nextSpeed = readOptionalScale(json, "speed", motion.speed) ?: return reply(400, "invalid")
+        val nextAccel = readOptionalScale(json, "accel", motion.accel) ?: return reply(400, "invalid")
+        val nextJerk = readOptionalScale(json, "jerk", motion.jerk) ?: return reply(400, "invalid")
+        if (nextSpeed !in SPEED_SCALE_MIN..SPEED_SCALE_MAX ||
+            nextAccel !in SPEED_SCALE_MIN..SPEED_SCALE_MAX ||
+            nextJerk !in SPEED_SCALE_MIN..SPEED_SCALE_MAX
+        ) {
+            return reply(400, "range")
+        }
+        return ok {
+            motion = MotionScales(speed = nextSpeed, accel = nextAccel, jerk = nextJerk)
+        }
+    }
+
+    private fun validateOptionalMoveOptions(json: FlatJsonObject): Reply? {
+        if ("speed" in json) {
+            val speed = json.double("speed") ?: return reply(400, "invalid")
+            if (speed !in SPEED_SCALE_MIN..SPEED_SCALE_MAX) return reply(400, "range")
+        }
+        if ("retarget" in json && json.boolean("retarget") == null) {
+            return reply(400, "invalid")
+        }
+        return null
+    }
+
+    private fun readOptionalScale(json: FlatJsonObject, key: String, fallback: Double): Double? =
+        if (key in json) json.double(key) else fallback
+
+    private fun FlatJsonObject.validSlot(): Int? {
+        val slot = long("slot") ?: return null
+        return if (slot in 0L until PRESET_SLOTS) slot.toInt() else null
+    }
+
+    private fun isValidJogComponent(component: Double): Boolean =
+        component.isFinite() && (component == 0.0 || abs(component) in JOG_MIN..1.0)
+
+    private fun rotate() {
+        epoch++
+        seq = 0
+    }
+
+    private inline fun ok(change: () -> Unit): Reply {
+        change()
+        return reply(200, "ok")
+    }
+
+    private fun reply(status: Int, result: String): Reply =
+        Reply.State(status, snapshot(result = result))
+
+    private companion object {
+        const val PAN_MIN = -170.0
+        const val PAN_MAX = 170.0
+        const val TILT_MIN = -30.0
+        const val TILT_MAX = 50.0
+        val ZERO_JOG = 0.0 to 0.0
+        val ALLOWED_KEYS: Map<String, Set<String>> = mapOf(
+            "stop" to setOf("op", "epoch", "seq"),
+            "reference" to setOf("op", "epoch", "seq", "pan", "tilt"),
+            "arm" to setOf("op", "epoch", "seq"),
+            "disarm" to setOf("op", "epoch", "seq"),
+            "heartbeat" to setOf("op", "epoch", "seq"),
+            "jog" to setOf("op", "epoch", "seq", "pan", "tilt"),
+            "center" to setOf("op", "epoch", "seq", "speed", "retarget"),
+            "preset_move" to setOf("op", "epoch", "seq", "slot", "speed", "retarget"),
+            "preset_save" to setOf("op", "epoch", "seq", "slot", "name"),
+            "preset_clear" to setOf("op", "epoch", "seq", "slot"),
+            "motion" to setOf("op", "epoch", "seq", "speed", "accel", "jerk"),
+        )
+    }
 }

@@ -18,6 +18,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -408,6 +411,47 @@ class CamxClientHostTest {
         assertEquals(oversizePayload.size, datagram.payload.size)
         assertTrue(oversizePayload.contentEquals(datagram.payload))
         assertNull(parseBeacon(datagram.payload, datagram.sourceHost))
+    }
+
+    @Test
+    fun udpBeaconDatagramsIsolatesSequentialDecreasingSizePackets(): Unit = runBlocking {
+        val boundPort = CompletableDeferred<Int>()
+        val firstReceived = CompletableDeferred<Unit>()
+        val firstPayload = ByteArray(180) { index -> ('A'.code + (index % 26)).toByte() }
+        val secondPayload = ByteArray(20) { index -> ('0'.code + (index % 10)).toByte() }
+
+        val received = async(Dispatchers.IO) {
+            udpBeaconDatagrams(
+                port = 0,
+                ioDispatcher = Dispatchers.IO,
+                onBound = { boundPort.complete(it) },
+            )
+                .onEach { firstReceived.complete(Unit) }
+                .take(2)
+                .toList()
+        }
+        try {
+            val port = withTimeout(5_000) { boundPort.await() }
+            val loopback = InetAddress.getLoopbackAddress()
+            DatagramSocket().use { sender ->
+                sender.send(DatagramPacket(firstPayload, firstPayload.size, loopback, port))
+                // Wait until the first datagram is collected before reusing the receiver buffer for the shorter packet.
+                withTimeout(5_000) { firstReceived.await() }
+                sender.send(DatagramPacket(secondPayload, secondPayload.size, loopback, port))
+            }
+
+            val datagrams = withTimeout(5_000) { received.await() }
+            assertEquals(2, datagrams.size)
+            assertEquals("127.0.0.1", datagrams[0].sourceHost)
+            assertEquals(firstPayload.size, datagrams[0].payload.size)
+            assertTrue(firstPayload.contentEquals(datagrams[0].payload))
+            assertEquals("127.0.0.1", datagrams[1].sourceHost)
+            assertEquals(secondPayload.size, datagrams[1].payload.size)
+            assertTrue(secondPayload.contentEquals(datagrams[1].payload))
+            assertFalse(datagrams[0].payload === datagrams[1].payload)
+        } finally {
+            received.cancel()
+        }
     }
 
     @Test

@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -74,6 +77,11 @@ import dev.camx.remote.protocol.isValidPresetSlot
 private val WIDE_LAYOUT_MIN_WIDTH = 600.dp
 private val TALL_WIDE_MIN_WIDTH = 720.dp
 private val TALL_WIDE_MIN_HEIGHT = 680.dp
+private val COMPACT_CONTROLS_PANEL_WIDTH = 320.dp
+private val BODY_HORIZONTAL_PADDING = 20.dp
+private val WIDE_PANE_SPACING = 20.dp
+private const val LEFT_PANE_WIDTH_WEIGHT = 0.45f
+private const val RIGHT_PANE_WIDTH_WEIGHT = 0.55f
 private val MAX_JOG_PAD_SIZE = 340.dp
 private val PROGRESS_BAR_HEIGHT = 2.dp
 private val TightPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
@@ -85,14 +93,26 @@ private const val DIALOG_TAG_PRESET = "preset"
 internal data class RemoteLayoutSpec(
     val isWide: Boolean,
     val readoutInLeftPane: Boolean,
+    val presetColumns: Int,
+    val wrapControlButtons: Boolean,
 )
+
+internal fun isWideRemoteWidth(widthDp: Dp): Boolean =
+    widthDp.value.isFinite() && widthDp >= WIDE_LAYOUT_MIN_WIDTH
 
 internal fun resolveRemoteLayout(
     widthDp: Dp,
     heightDp: Dp,
     fontScale: Float,
+    horizontalInsetsDp: Dp = 0.dp,
 ): RemoteLayoutSpec {
-    val isWide = widthDp.value.isFinite() && widthDp >= WIDE_LAYOUT_MIN_WIDTH
+    val isWide = isWideRemoteWidth(widthDp)
+    val effectiveWidthDp = if (widthDp.value.isFinite() && horizontalInsetsDp.value.isFinite()) {
+        (widthDp - horizontalInsetsDp.coerceAtLeast(0.dp)).coerceAtLeast(0.dp)
+    } else {
+        Dp.Unspecified
+    }
+    val panelWidthDp = resolveControlPanelWidth(effectiveWidthDp = effectiveWidthDp, isWide = isWide)
     // Keep the readout in the scrollable right pane unless the left pane is large enough not to crush JogPad.
     val readoutInLeftPane = isWide &&
         widthDp >= TALL_WIDE_MIN_WIDTH &&
@@ -100,10 +120,23 @@ internal fun resolveRemoteLayout(
         heightDp >= TALL_WIDE_MIN_HEIGHT &&
         fontScale.isFinite() &&
         fontScale < LARGE_FONT_SCALE_THRESHOLD
+    val wrapControlButtons = !panelWidthDp.value.isFinite() ||
+        panelWidthDp < COMPACT_CONTROLS_PANEL_WIDTH ||
+        !fontScale.isFinite() ||
+        fontScale >= LARGE_FONT_SCALE_THRESHOLD
     return RemoteLayoutSpec(
         isWide = isWide,
         readoutInLeftPane = readoutInLeftPane,
+        presetColumns = resolvePresetColumnsForPanel(panelWidthDp = panelWidthDp, fontScale = fontScale),
+        wrapControlButtons = wrapControlButtons,
     )
+}
+
+private fun resolveControlPanelWidth(effectiveWidthDp: Dp, isWide: Boolean): Dp = when {
+    !effectiveWidthDp.value.isFinite() -> Dp.Unspecified
+    isWide -> ((effectiveWidthDp - BODY_HORIZONTAL_PADDING * 2 - WIDE_PANE_SPACING) * RIGHT_PANE_WIDTH_WEIGHT)
+        .coerceAtLeast(0.dp)
+    else -> (effectiveWidthDp - BODY_HORIZONTAL_PADDING * 2).coerceAtLeast(0.dp)
 }
 
 @Immutable
@@ -231,16 +264,13 @@ internal fun RemoteContent(
     // Read container dimensions directly instead of BoxWithConstraints to avoid extra subcomposition.
     val containerSize = LocalWindowInfo.current.containerSize
     val density = LocalDensity.current
-    val layout = with(density) {
-        resolveRemoteLayout(
-            widthDp = containerSize.width.toDp(),
-            heightDp = containerSize.height.toDp(),
-            fontScale = fontScale,
-        )
-    }
+    val layoutDirection = LocalLayoutDirection.current
+    val widthDp = with(density) { containerSize.width.toDp() }
+    val heightDp = with(density) { containerSize.height.toDp() }
+    val fontScale = density.fontScale
     // Hoist narrow slices so telemetry updates do not invalidate Scaffold's topBar/bottomBar slots.
     val topBarState = uiModel.topBar
-    val isWideLayout = layout.isWide
+    val isWideLayout = isWideRemoteWidth(widthDp)
 
     Scaffold(
         modifier = modifier,
@@ -263,10 +293,18 @@ internal fun RemoteContent(
             }
         },
     ) { padding ->
-        if (isWideLayout) {
+        val horizontalInsetsDp =
+            padding.calculateStartPadding(layoutDirection) + padding.calculateEndPadding(layoutDirection)
+        val layout = resolveRemoteLayout(
+            widthDp = widthDp,
+            heightDp = heightDp,
+            fontScale = fontScale,
+            horizontalInsetsDp = horizontalInsetsDp,
+        )
+        if (layout.isWide) {
             WideRemoteBody(
                 uiModel = uiModel,
-                showReadoutInLeftPane = layout.readoutInLeftPane,
+                layout = layout,
                 onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
@@ -275,6 +313,7 @@ internal fun RemoteContent(
         } else {
             CompactRemoteBody(
                 uiModel = uiModel,
+                layout = layout,
                 onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
@@ -287,6 +326,7 @@ internal fun RemoteContent(
 @Composable
 private fun CompactRemoteBody(
     uiModel: RemoteUiModel,
+    layout: RemoteLayoutSpec,
     onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -294,13 +334,13 @@ private fun CompactRemoteBody(
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = BODY_HORIZONTAL_PADDING, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         RemoteControlPanels(
             uiModel = uiModel,
-            readout = uiModel.readout,
+            layout = layout,
             onAction = onAction,
             jogPadSlot = {
                 JogPad(
@@ -320,22 +360,22 @@ private fun CompactRemoteBody(
 @Composable
 private fun WideRemoteBody(
     uiModel: RemoteUiModel,
-    showReadoutInLeftPane: Boolean,
+    layout: RemoteLayoutSpec,
     onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        modifier = modifier.padding(horizontal = BODY_HORIZONTAL_PADDING, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(WIDE_PANE_SPACING),
     ) {
         Column(
             modifier = Modifier
-                .weight(0.45f)
+                .weight(LEFT_PANE_WIDTH_WEIGHT)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (showReadoutInLeftPane) {
+            if (layout.readoutInLeftPane) {
                 ReadoutCard(state = uiModel.readout)
             }
             Box(
@@ -359,7 +399,7 @@ private fun WideRemoteBody(
         }
         Column(
             modifier = Modifier
-                .weight(0.55f)
+                .weight(RIGHT_PANE_WIDTH_WEIGHT)
                 .fillMaxHeight()
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -367,7 +407,7 @@ private fun WideRemoteBody(
         ) {
             RemoteControlPanels(
                 uiModel = uiModel,
-                readout = uiModel.readout.takeIf { !showReadoutInLeftPane },
+                layout = layout,
                 onAction = onAction,
             )
         }
@@ -377,7 +417,7 @@ private fun WideRemoteBody(
 @Composable
 private fun RemoteControlPanels(
     uiModel: RemoteUiModel,
-    readout: ReadoutState?,
+    layout: RemoteLayoutSpec,
     onAction: (RemoteContentAction) -> Unit,
     jogPadSlot: (@Composable () -> Unit)? = null,
 ) {
@@ -385,16 +425,18 @@ private fun RemoteControlPanels(
         UnauthorizedCard(onRequestToken = { onAction(RemoteAction.RequestToken) })
     }
     StatusRow(state = uiModel.statusRow)
-    if (readout != null) {
-        ReadoutCard(state = readout)
+    if (!layout.readoutInLeftPane) {
+        ReadoutCard(state = uiModel.readout)
     }
     jogPadSlot?.invoke()
     ControlsCard(
         state = uiModel.controls,
+        wrapButtons = layout.wrapControlButtons,
         onAction = onAction,
     )
     PresetsCard(
         state = uiModel.presets,
+        presetColumns = layout.presetColumns,
         onRecall = { onAction(RemoteAction.RecallPreset(it)) },
         onEdit = { onAction(RemoteContentAction.EditPreset(it)) },
     )
@@ -528,12 +570,12 @@ private fun ReadoutCard(
 @Composable
 private fun ControlsCard(
     state: ControlsState,
+    wrapButtons: Boolean,
     onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val useWrappingRow = LocalDensity.current.fontScale >= LARGE_FONT_SCALE_THRESHOLD
     SectionCard(modifier) {
-        if (useWrappingRow) {
+        if (wrapButtons) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -600,6 +642,7 @@ private fun PrimaryControlButtons(
 @Composable
 private fun PresetsCard(
     state: PresetsUiState,
+    presetColumns: Int,
     onRecall: (Int) -> Unit,
     onEdit: (Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -615,6 +658,7 @@ private fun PresetsCard(
             state = state,
             onRecall = onRecall,
             onEdit = onEdit,
+            columns = presetColumns,
         )
     }
 }
