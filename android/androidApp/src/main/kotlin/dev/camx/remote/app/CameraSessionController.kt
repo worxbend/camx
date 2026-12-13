@@ -1,9 +1,5 @@
 package dev.camx.remote.app
 
-import android.annotation.SuppressLint
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
 import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.discovery.FoundDevice
@@ -19,117 +15,72 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
-/** Single-flight coroutine slot with identity-checked cleanup safe under immediate dispatchers. */
-internal class SingleFlightJob {
-    private var job: Job? = null
-
-    val isActive: Boolean get() = job?.isActive == true
-
-    fun launchIfIdle(scope: CoroutineScope, block: suspend CoroutineScope.() -> Unit): Boolean {
-        if (isActive) return false
-        start(scope, block)
-        return true
-    }
-
-    fun replace(scope: CoroutineScope, block: suspend CoroutineScope.() -> Unit) {
-        cancel()
-        start(scope, block)
-    }
-
-    fun cancel() {
-        val previous = job
-        job = null
-        previous?.cancel()
-    }
-
-    private fun start(scope: CoroutineScope, block: suspend CoroutineScope.() -> Unit) {
-        val launched = scope.launch(start = CoroutineStart.LAZY) {
-            val current = coroutineContext[Job]
-            try {
-                block()
-            } finally {
-                if (job === current) {
-                    job = null
-                }
-            }
-        }
-        job = launched
-        launched.start()
-        if (!launched.isActive && job === launched) {
-            job = null
-        }
-    }
-}
-
-internal data class SessionCallbacks(
-    val onStateChanged: (SessionState) -> Unit,
-    val onNotice: (String) -> Unit,
-    val onBackground: () -> Unit,
-    val onClose: () -> Unit = {},
+internal data class ActiveSession(
+    val device: FoundDevice,
+    val state: SessionState,
 )
 
 /**
- * Owns the active [CamxSession], foreground/background lifecycle, command/nudge scopes, and
- * thread-confined emergency STOP teardown that outlives ViewModel scope cancellation.
+ * Sole SSOT for the active [CamxSession], its command/nudge scopes, and thread-confined
+ * emergency STOP teardown that outlives ViewModel scope cancellation.
  */
 internal class CameraSessionController(
     private val parentScope: CoroutineScope,
     private val transportFactory: (FoundDevice, String) -> CamxTransport,
     private val clock: () -> Long,
-    // Process-scoped ProcessLifecycleOwner lifecycle, never an Activity lifecycle.
-    @SuppressLint("StaticFieldLeak")
-    private val processLifecycle: Lifecycle,
-    private val callbacks: SessionCallbacks,
+    private val isForeground: () -> Boolean,
+    private val onClose: () -> Unit = {},
     private val sessionDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    private val sessionScope =
-        CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + sessionDispatcher)
+    private val _activeSession = MutableStateFlow<ActiveSession?>(null)
+    val activeSession: StateFlow<ActiveSession?> = _activeSession.asStateFlow()
+
+    // Explicit capacity: Channel.BUFFERED with non-SUSPEND overflow shrinks to capacity 1 in kotlinx.coroutines.
+    private val _notices = Channel<String>(
+        capacity = NOTICE_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val notices: Flow<String> = _notices.receiveAsFlow()
+
+    private val sessionScope = newSessionChildScope()
 
     // Independent of viewModelScope so emergency STOPs finish before onClose() tears down HTTP.
     private val teardownScope = CoroutineScope(SupervisorJob() + sessionDispatcher)
     private val nudgeJob = SingleFlightJob()
     private val activeStopJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
 
-    private var activeSession: CamxSession? = null
+    private var currentSession: CamxSession? = null
     private var activeSessionStopJob: Job? = null
     private var sessionCommandScope: CoroutineScope? = null
     private var sessionObserverScope: CoroutineScope? = null
     private var cleared = false
 
-    // Process-level, so a rotation does not count as leaving the app.
-    private val foregroundObserver = object : DefaultLifecycleObserver {
-        override fun onStart(owner: LifecycleOwner) {
-            onForeground()
-        }
-
-        override fun onStop(owner: LifecycleOwner) {
-            onBackground()
-        }
-    }
-
-    init {
-        processLifecycle.addObserver(foregroundObserver)
-    }
-
-    fun open(device: FoundDevice, token: String, onOpened: (SessionState) -> Unit) {
+    fun open(device: FoundDevice, token: String) {
         if (cleared) return
         detachActiveSession()
 
         val session = CamxSession(transportFactory(device, token), sessionScope, clock)
-        activeSession = session
+        currentSession = session
         activeSessionStopJob = null
-        onOpened(session.state.value)
-        observeSession(session)
+        _activeSession.value = ActiveSession(device, session.state.value)
+        observeSession(device, session)
 
-        if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+        if (isForeground()) {
             ensureCommandScope()
             session.start()
         }
@@ -142,7 +93,7 @@ internal class CameraSessionController(
 
     fun send(command: Command) {
         if (cleared) return
-        val session = activeSession ?: return
+        val session = currentSession ?: return
         val scope = activeCommandScope() ?: return
         scope.launch {
             session.send(command)
@@ -152,19 +103,23 @@ internal class CameraSessionController(
     fun stop() {
         if (cleared) return
         nudgeJob.cancel()
-        activeSession?.stop()
+        val session = currentSession ?: return
+        val stopJob = launchEmergencyStop(session)
+        if (stopJob.isActive) {
+            activeSessionStopJob = stopJob
+        }
     }
 
     fun jog(vector: JogVector) {
         if (cleared) return
         nudgeJob.cancel()
-        activeSession?.setJog(vector)
+        currentSession?.setJog(vector)
     }
 
     /** Short jog for accessibility actions, where dragging is not practical. */
     fun nudge(vector: JogVector) {
         if (cleared) return
-        val session = activeSession ?: return
+        val session = currentSession ?: return
         val scope = activeCommandScope() ?: return
         nudgeJob.replace(scope) {
             session.setJog(vector)
@@ -173,60 +128,17 @@ internal class CameraSessionController(
         }
     }
 
-    fun clear() {
+    fun onForeground() {
         if (cleared) return
-        cleared = true
-        processLifecycle.removeObserver(foregroundObserver)
-        detachActiveSession()
-
-        val pendingStops = activeStopJobs.filter(Job::isActive)
-        if (pendingStops.isEmpty()) {
-            launchCleanupClose()
-        } else {
-            launchBoundedTeardown(pendingStops)
-        }
-    }
-
-    private fun launchCleanupClose() {
-        teardownScope.launch(cleanupDispatcher) {
-            try {
-                callbacks.onClose()
-            } finally {
-                teardownScope.cancel()
-            }
-        }
-    }
-
-    private fun launchBoundedTeardown(pendingStops: List<Job>) {
-        teardownScope.launch {
-            try {
-                withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                    pendingStops.forEach { it.join() }
-                }
-            } finally {
-                try {
-                    withContext(NonCancellable + cleanupDispatcher) {
-                        callbacks.onClose()
-                    }
-                } finally {
-                    teardownScope.cancel()
-                }
-            }
-        }
-    }
-
-    private fun onForeground() {
-        if (cleared) return
-        val session = activeSession ?: return
+        val session = currentSession ?: return
         activeSessionStopJob = null
         ensureCommandScope()
         session.start()
     }
 
-    private fun onBackground() {
+    fun onBackground() {
         if (cleared) return
-        callbacks.onBackground()
-        val session = activeSession
+        val session = currentSession
         // Initiate emergency STOP before cancelling commands or closing the session so
         // Main.immediate cancellation of in-flight Arm cannot clear state beforehand.
         if (session != null && activeSessionStopJob?.isActive != true && session.needsEmergencyStop()) {
@@ -240,17 +152,63 @@ internal class CameraSessionController(
         session?.close()
     }
 
+    fun clear() {
+        if (cleared) return
+        cleared = true
+        detachActiveSession()
+        _notices.close()
+
+        val pendingStops = activeStopJobs.filter(Job::isActive)
+        if (pendingStops.isEmpty()) {
+            launchCleanupClose()
+        } else {
+            launchBoundedTeardown(pendingStops)
+        }
+    }
+
+    private fun launchCleanupClose() {
+        teardownScope.launch(cleanupDispatcher) {
+            try {
+                onClose()
+            } finally {
+                teardownScope.cancel()
+            }
+        }
+    }
+
+    private fun launchBoundedTeardown(pendingStops: List<Job>) {
+        teardownScope.launch {
+            try {
+                val completed = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                    pendingStops.forEach { it.join() }
+                }
+                if (completed == null) {
+                    pendingStops.forEach(Job::cancel)
+                }
+            } finally {
+                try {
+                    withContext(NonCancellable + cleanupDispatcher) {
+                        onClose()
+                    }
+                } finally {
+                    teardownScope.cancel()
+                }
+            }
+        }
+    }
+
     private fun detachActiveSession() {
-        val session = activeSession
+        val session = currentSession
         val alreadyStopping = activeSessionStopJob?.isActive == true
+        cancelSessionObservers()
         if (session != null && !alreadyStopping && session.needsEmergencyStop()) {
             launchEmergencyStop(session)
         }
         nudgeJob.cancel()
         cancelCommandScope()
-        cancelSessionObservers()
-        activeSession = null
+        currentSession = null
         activeSessionStopJob = null
+        _activeSession.value = null
         session?.close()
     }
 
@@ -276,32 +234,33 @@ internal class CameraSessionController(
         return job
     }
 
-    private fun observeSession(session: CamxSession) {
+    private fun observeSession(device: FoundDevice, session: CamxSession) {
         cancelSessionObservers()
-        val observerScope =
-            CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + sessionDispatcher)
+        val observerScope = newSessionChildScope()
         sessionObserverScope = observerScope
         observerScope.launch {
             session.state.collect { state ->
-                if (activeSession === session) {
-                    callbacks.onStateChanged(state)
+                if (currentSession === session) {
+                    _activeSession.value = ActiveSession(device, state)
                 }
             }
         }
         observerScope.launch {
             session.notices.collect { notice ->
-                if (activeSession === session) {
-                    callbacks.onNotice(notice.text)
+                if (currentSession === session) {
+                    _notices.trySend(notice.text)
                 }
             }
         }
     }
 
+    private fun newSessionChildScope(): CoroutineScope =
+        CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + sessionDispatcher)
+
     private fun ensureCommandScope(): CoroutineScope {
         val existing = sessionCommandScope
         if (existing != null && existing.isActive) return existing
-        val created =
-            CoroutineScope(SupervisorJob(parentScope.coroutineContext[Job]) + sessionDispatcher)
+        val created = newSessionChildScope()
         sessionCommandScope = created
         return created
     }
@@ -321,5 +280,6 @@ internal class CameraSessionController(
 
     private companion object {
         const val NUDGE_MS = 700L
+        const val NOTICE_BUFFER_CAPACITY = 64
     }
 }

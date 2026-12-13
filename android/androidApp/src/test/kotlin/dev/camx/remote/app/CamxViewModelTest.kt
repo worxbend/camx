@@ -7,7 +7,11 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import dev.camx.remote.app.ui.DiscoverAction
+import dev.camx.remote.app.ui.DiscoverUiState
+import dev.camx.remote.app.ui.RemoteAction
 import dev.camx.remote.app.ui.RemoteRouteState
+import dev.camx.remote.app.ui.SIGNAL_FADING_MS
 import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
 import dev.camx.remote.client.Reply
@@ -18,7 +22,11 @@ import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.DeviceState
 import dev.camx.remote.protocol.FirmwareCode
 import dev.camx.remote.protocol.JogVector
+import dev.camx.remote.protocol.PRESET_SLOTS
+import dev.camx.remote.protocol.SPEED_SCALE_MAX
+import dev.camx.remote.protocol.SPEED_SCALE_MIN
 import dev.camx.remote.session.Link
+import dev.camx.remote.session.SessionState
 import dev.camx.remote.session.friendlyResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -32,6 +40,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestDispatcher
@@ -51,6 +60,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -1078,7 +1088,724 @@ class CamxViewModelTest {
             harness.vm.stop()
             runCurrent()
             assertTrue(routeEmissions.size > emissionsAfterArm)
-            assertFalse(assertNotNull(routeEmissions.last()).uiModel.canJog)
+            assertFalse(assertNotNull(routeEmissions.last()).uiModel.jogPad.canJog)
+        }
+    }
+
+    @Test
+    fun manualStopThenDisconnectAndClearReusesInFlightStopWithoutDuplicate() {
+        val events = mutableListOf<String>()
+        val stopGate = CompletableDeferred<Reply>()
+        var stopRequests = 0
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (body.contains("\"stop\"")) {
+                    stopRequests++
+                    events += "stop-started"
+                    val reply = stopGate.await()
+                    events += "stop-finished"
+                    reply
+                } else {
+                    null
+                }
+            }
+        }
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+            onClose = { events += "onClose" },
+        ) { harness ->
+            harness.vm.connect(device)
+            runCurrent()
+            harness.vm.send(Command.Arm)
+            runCurrent()
+
+            harness.vm.stop()
+            runCurrent()
+            assertEquals(1, stopRequests)
+
+            harness.vm.disconnect()
+            harness.store.clear()
+            runCurrent()
+            assertEquals(1, stopRequests, "disconnect/clear must not send a duplicate competing STOP")
+            assertEquals(0, harness.closeCount(), "onClose must await in-flight manual STOP")
+
+            stopGate.complete(Reply.State(200, transport.snapshot(stopped = true)))
+            runCurrent()
+            assertEquals(listOf("stop-started", "stop-finished", "onClose"), events)
+            assertEquals(1, harness.closeCount())
+        }
+    }
+
+    @Test
+    fun hangingStopIsCancelledBeforeOnCloseOnTimeout() {
+        val events = mutableListOf<String>()
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                if (body.contains("\"stop\"")) {
+                    suspendCancellableCoroutine<Reply> { continuation ->
+                        continuation.invokeOnCancellation {
+                            events += "stop-cancelled"
+                        }
+                    }
+                } else {
+                    null
+                }
+            }
+        }
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+            onClose = { events += "onClose" },
+        ) { harness ->
+            harness.vm.connect(device)
+            runCurrent()
+            harness.vm.send(Command.Arm)
+            runCurrent()
+
+            harness.store.clear()
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            advanceTimeBy(REQUEST_TIMEOUT_MS)
+            runCurrent()
+            assertEquals(listOf("stop-cancelled", "onClose"), events)
+            assertEquals(1, harness.closeCount())
+        }
+    }
+
+    @Test
+    fun savedCamerasRecoversAfterTransientIoExceptionOnStartDiscovery() {
+        val failGate = CompletableDeferred<Unit>()
+        var subscriptions = 0
+        val recoveringSaved = object : SavedCameraRepository {
+            override val addresses: Flow<List<Pair<String, Int>>> = flow {
+                subscriptions++
+                if (subscriptions == 1) {
+                    emit(listOf("192.168.1.10" to 80))
+                    failGate.await()
+                    throw IOException("storage offline")
+                } else {
+                    emit(listOf("192.168.1.10" to 80, "192.168.1.20" to 8080))
+                }
+            }
+
+            override suspend fun add(host: String, port: Int) = Unit
+            override suspend fun remove(host: String, port: Int) = Unit
+        }
+        runVmTest(savedCamerasOverride = recoveringSaved) { harness ->
+            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.uiState.value.devices.map { it.key })
+
+            failGate.complete(Unit)
+            runCurrent()
+            assertEquals(1, subscriptions)
+
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(2, subscriptions)
+            assertEquals(
+                listOf("ip:192.168.1.10:80", "ip:192.168.1.20:8080"),
+                harness.vm.uiState.value.devices.map { it.key },
+            )
+        }
+    }
+
+    @Test
+    fun forgetCancelsInFlightConnectAndDisconnectsActiveManualDevice() {
+        val manualConnecting = FoundDevice.manual("192.168.1.50", 8080)
+        val manualActive = FoundDevice.manual("192.168.1.60", 80)
+        val tokenGate = CompletableDeferred<String?>()
+        val transport = ScriptedTransport()
+        runVmTest(
+            initialSaved = listOf("192.168.1.50" to 8080, "192.168.1.60" to 80),
+            initialTokens = mapOf(
+                manualConnecting.key to "tok-connecting",
+                manualActive.key to "tok-active",
+            ),
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            // In-flight connect for forgotten manual camera is cancelled before opening a session.
+            harness.tokens.deferredGet[manualConnecting.key] = tokenGate
+            harness.vm.connect(manualConnecting)
+            runCurrent()
+            harness.vm.forget(manualConnecting)
+            runCurrent()
+            tokenGate.complete("tok-connecting")
+            runCurrent()
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.tokenRequest.value)
+            assertNull(harness.tokens.tokens[manualConnecting.key])
+            assertEquals(listOf("192.168.1.60" to 80), harness.saved.addresses.value)
+
+            // Active armed manual camera stops, disconnects, and deletes persisted state on forget.
+            harness.vm.connect(manualActive)
+            runCurrent()
+            harness.vm.send(Command.Arm)
+            runCurrent()
+            assertEquals(manualActive, harness.vm.activeDevice.value)
+
+            harness.vm.forget(manualActive)
+            runCurrent()
+            assertTrue(transport.stopped, "forgetting an armed active camera must send emergency STOP")
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.uiState.value.activeDevice)
+            assertTrue(harness.saved.addresses.value.isEmpty())
+            assertNull(harness.tokens.tokens[manualActive.key])
+        }
+    }
+
+    @Test
+    fun steadyStateBeaconsEmitZeroDiscoverUiStateUpdatesAndSilenceFlipsFadingOnce() {
+        val beacons = MutableSharedFlow<Datagram>()
+        runVmTest(beaconProvider = { beacons }) { harness ->
+            val discoverEmissions = mutableListOf<DiscoverUiState>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                harness.vm.discoverUiState.collect { discoverEmissions += it }
+            }
+
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+
+            val beacon = sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40")
+            beacons.emit(beacon)
+            runCurrent()
+            assertEquals(1, harness.vm.discoverUiState.value.devices.size)
+            assertFalse(harness.vm.discoverUiState.value.devices.single().isFading)
+
+            val emissionsAfterInitialDiscovery = discoverEmissions.size
+
+            // Steady-state 1 Hz beacons over 4 seconds must produce ZERO discoverUiState emissions.
+            repeat(4) {
+                advanceTimeBy(1_000)
+                runCurrent()
+                beacons.emit(beacon)
+                runCurrent()
+            }
+            assertEquals(
+                emissionsAfterInitialDiscovery,
+                discoverEmissions.size,
+                "steady-state 1 Hz beacons must not re-emit discoverUiState",
+            )
+
+            // Just before 2.5 s of silence, still Live with zero extra emissions.
+            advanceTimeBy(SIGNAL_FADING_MS - 500L)
+            runCurrent()
+            assertEquals(emissionsAfterInitialDiscovery, discoverEmissions.size)
+            assertFalse(harness.vm.discoverUiState.value.devices.single().isFading)
+
+            // Crossing 2.5 s of silence flips isFading to true exactly once.
+            advanceTimeBy(500L)
+            runCurrent()
+            assertEquals(emissionsAfterInitialDiscovery + 1, discoverEmissions.size)
+            assertTrue(harness.vm.discoverUiState.value.devices.single().isFading)
+
+            // Continued silence before 5 s expiry does not re-emit.
+            advanceTimeBy(1_500L)
+            runCurrent()
+            assertEquals(emissionsAfterInitialDiscovery + 1, discoverEmissions.size)
+            assertTrue(harness.vm.discoverUiState.value.devices.single().isFading)
+
+            // Fresh beacon restores Live exactly once.
+            beacons.emit(beacon)
+            runCurrent()
+            assertEquals(emissionsAfterInitialDiscovery + 2, discoverEmissions.size)
+            assertFalse(harness.vm.discoverUiState.value.devices.single().isFading)
+
+            harness.vm.onDiscoverAction(DiscoverAction.StopDiscovery)
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun onDiscoverActionDispatchesConnectForgetAndAddManualSafely() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val transport = ScriptedTransport()
+        runVmTest(
+            initialSaved = listOf("192.168.1.50" to 8080),
+            initialTokens = mapOf("a1b2c3d4e5f6" to "tok-live"),
+            beaconProvider = { beacons },
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+
+            // Unknown keys and invalid manual addresses are ignored safely.
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("missing-key"))
+            harness.vm.onDiscoverAction(DiscoverAction.Forget("missing-key"))
+            harness.vm.onDiscoverAction(DiscoverAction.AddManual("not-an-ip", 80))
+            runCurrent()
+            assertNull(harness.vm.activeDevice.value)
+            assertEquals(listOf("192.168.1.50" to 8080), harness.saved.addresses.value)
+
+            // Connect by discovered device key opens the session.
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+            assertEquals("a1b2c3d4e5f6", harness.vm.activeDevice.value?.key)
+
+            // Forget by manual key removes the persisted manual entry.
+            harness.vm.onDiscoverAction(DiscoverAction.Forget("ip:192.168.1.50:8080"))
+            runCurrent()
+            assertTrue(harness.saved.addresses.value.isEmpty())
+
+            // AddManual persists and requests token for a new camera.
+            harness.vm.onDiscoverAction(DiscoverAction.AddManual("192.168.1.60", 80))
+            runCurrent()
+            assertEquals(listOf("192.168.1.60" to 80), harness.saved.addresses.value)
+            assertEquals("ip:192.168.1.60:80", harness.vm.tokenRequest.value?.key)
+        }
+    }
+
+    @Test
+    fun discoverUiStateDoesNotReEmitOnSessionTelemetryTicks() {
+        val transport = ScriptedTransport()
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            val discoverEmissions = mutableListOf<DiscoverUiState>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                harness.vm.discoverUiState.collect { discoverEmissions += it }
+            }
+
+            harness.vm.connect(device)
+            runCurrent()
+            val emissionsBeforeTelemetry = discoverEmissions.size
+
+            harness.vm.send(Command.Arm)
+            runCurrent()
+            advanceTimeBy(3_500)
+            assertTrue(transport.seq >= 3)
+            assertEquals(
+                emissionsBeforeTelemetry,
+                discoverEmissions.size,
+                "session telemetry ticks must not re-emit discoverUiState",
+            )
+        }
+    }
+
+    @Test
+    fun effectsDropOldestWhenBufferOverflows() {
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest { harness ->
+            repeat(70) {
+                harness.vm.submitToken(device, "bad token")
+            }
+            harness.saved.failNextAdd = IOException("disk full")
+            harness.vm.addManual("10.0.0.8")
+            runCurrent()
+
+            val messages = mutableListOf<String>()
+            val collector = backgroundScope.launch {
+                harness.vm.effects.collect { effect ->
+                    if (effect is CamxUiEffect.ShowMessage) messages += effect.text
+                }
+            }
+            runCurrent()
+            assertTrue(
+                messages.lastOrNull() == "Could not save camera on this device.",
+                "newest effect must survive buffer overflow; saw last=${messages.lastOrNull()}",
+            )
+            collector.cancel()
+        }
+    }
+
+    private fun recoveringSavedCameras(
+        initial: List<Pair<String, Int>>,
+        failGate: CompletableDeferred<Unit>,
+        onSubscribe: () -> Unit,
+    ): SavedCameraRepository {
+        val backing = MutableStateFlow(initial)
+        var firstSubscription = true
+        return object : SavedCameraRepository {
+            override val addresses: Flow<List<Pair<String, Int>>> = flow {
+                onSubscribe()
+                if (firstSubscription) {
+                    firstSubscription = false
+                    emit(backing.value)
+                    failGate.await()
+                    throw IOException("storage offline")
+                } else {
+                    backing.collect { emit(it) }
+                }
+            }
+
+            override suspend fun add(host: String, port: Int) {
+                val pair = host to port
+                if (pair !in backing.value) backing.value = backing.value + pair
+            }
+
+            override suspend fun remove(host: String, port: Int) {
+                backing.value = backing.value.filterNot { it == (host to port) }
+            }
+        }
+    }
+
+    @Test
+    fun savedCamerasRecoversAfterTransientIoExceptionOnAddManual() {
+        val failGate = CompletableDeferred<Unit>()
+        var subscriptions = 0
+        val recoveringSaved = recoveringSavedCameras(listOf("192.168.1.10" to 80), failGate) { subscriptions++ }
+        runVmTest(savedCamerasOverride = recoveringSaved) { harness ->
+            assertEquals(listOf("ip:192.168.1.10:80"), harness.vm.discoverUiState.value.devices.map { it.key })
+
+            failGate.complete(Unit)
+            runCurrent()
+            assertEquals(1, subscriptions)
+
+            assertTrue(harness.vm.addManual("192.168.1.30:8080"))
+            runCurrent()
+            assertEquals(2, subscriptions, "successful addManual() must re-subscribe savedCameras SSOT")
+            assertEquals(
+                listOf("ip:192.168.1.10:80", "ip:192.168.1.30:8080"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+            )
+            assertEquals(
+                listOf("ip:192.168.1.10:80", "ip:192.168.1.30:8080"),
+                harness.vm.uiState.value.devices.map { it.key },
+            )
+        }
+    }
+
+    @Test
+    fun savedCamerasRecoversAfterTransientIoExceptionOnForget() {
+        val failGate = CompletableDeferred<Unit>()
+        var subscriptions = 0
+        val recoveringSaved = recoveringSavedCameras(
+            listOf("192.168.1.10" to 80, "192.168.1.20" to 8080),
+            failGate,
+        ) { subscriptions++ }
+        runVmTest(savedCamerasOverride = recoveringSaved) { harness ->
+            assertEquals(
+                listOf("ip:192.168.1.10:80", "ip:192.168.1.20:8080"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+            )
+
+            failGate.complete(Unit)
+            runCurrent()
+            assertEquals(1, subscriptions)
+
+            harness.vm.forget(FoundDevice.manual("192.168.1.10", 80))
+            runCurrent()
+            assertEquals(2, subscriptions, "successful forget() must re-subscribe savedCameras SSOT")
+            assertEquals(
+                listOf("ip:192.168.1.20:8080"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+            )
+        }
+    }
+
+    @Test
+    fun forgetCancelsInFlightConnectWithoutOpeningTokenDialogAndPreservesUnrelatedConnect() {
+        val manualA = FoundDevice.manual("192.168.1.50", 8080)
+        val manualB = FoundDevice.manual("192.168.1.60", 80)
+        val missingTokenGate = CompletableDeferred<String?>()
+        val validTokenGate = CompletableDeferred<String?>()
+        runVmTest(
+            initialSaved = listOf("192.168.1.50" to 8080, "192.168.1.60" to 80),
+            initialTokens = mapOf(manualB.key to "tok-b"),
+        ) { harness ->
+            // Forgetting manualA while its connect lookup is pending suppresses TokenDialog even when token is null.
+            harness.tokens.deferredGet[manualA.key] = missingTokenGate
+            harness.vm.connect(manualA)
+            runCurrent()
+            harness.vm.forget(manualA)
+            runCurrent()
+            missingTokenGate.complete(null)
+            runCurrent()
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.tokenRequest.value)
+
+            // Forgetting an unrelated device must not cancel manualB's in-flight connect.
+            harness.tokens.deferredGet[manualB.key] = validTokenGate
+            harness.vm.connect(manualB)
+            runCurrent()
+            harness.vm.forget(FoundDevice.manual("192.168.1.70", 80))
+            runCurrent()
+            validTokenGate.complete("tok-b")
+            runCurrent()
+            assertEquals(manualB, harness.vm.activeDevice.value)
+            assertEquals(manualB, harness.vm.remoteRouteState.value?.device)
+        }
+    }
+
+    @Test
+    fun forgetIsSerializedBeforeSubsequentSubmitTokenSoTrailingRemovePreservesNewToken() {
+        val manual = FoundDevice.manual("192.168.1.50", 8080)
+        val removeGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        runVmTest(
+            initialSaved = listOf("192.168.1.50" to 8080),
+            initialTokens = mapOf(manual.key to "old-token"),
+        ) { harness ->
+            harness.saved.deferredRemove["192.168.1.50" to 8080] = removeGate
+            harness.saved.onRemove = { events += "saved-remove" }
+            harness.tokens.onRemove = { events += "token-remove" }
+            harness.tokens.onPut = { events += "token-put" }
+
+            // forget() enters storageMutex and suspends inside savedCameras.remove.
+            harness.vm.forget(manual)
+            runCurrent()
+            assertTrue(events.isEmpty())
+
+            // submitToken() arrives before forget()'s trailing tokenRepository.remove runs.
+            harness.vm.submitToken(manual, "new-token")
+            runCurrent()
+            assertEquals("old-token", harness.tokens.tokens[manual.key], "submitToken must wait for storageMutex")
+
+            removeGate.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("saved-remove", "token-remove", "token-put"), events)
+            assertEquals("new-token", harness.tokens.tokens[manual.key], "forget's remove must not delete new token")
+            assertEquals(manual, harness.vm.activeDevice.value)
+            assertEquals(manual, harness.vm.remoteRouteState.value?.device)
+            assertNull(harness.vm.tokenRequest.value)
+        }
+    }
+
+    @Test
+    fun onProcessBackgroundCancelsActiveDiscoveryAndPendingConnectLookup() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-studio", "192.168.1.40", 80, "1.3.0", 0L)
+        val tokenGate = CompletableDeferred<String?>()
+        runVmTest(beaconProvider = { beacons }) { harness ->
+            harness.vm.startDiscovery()
+            runCurrent()
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+            assertEquals(listOf("a1b2c3d4e5f6"), harness.vm.discoverUiState.value.devices.map { it.key })
+
+            harness.tokens.deferredGet[device.key] = tokenGate
+            harness.vm.connect(device)
+            runCurrent()
+
+            // Process moving to background must cancel both discovery and pending connect token lookup.
+            harness.lifecycle.moveToStop()
+            runCurrent()
+
+            beacons.emit(sampleBeacon("bbbbbbbbbbbb", "cam-after-bg", "192.168.1.41"))
+            tokenGate.complete("valid-token")
+            runCurrent()
+
+            assertEquals(
+                listOf("a1b2c3d4e5f6"),
+                harness.vm.discoverUiState.value.devices.map { it.key },
+                "discovery must stop collecting beacons after process background",
+            )
+            assertNull(harness.vm.activeDevice.value, "pending connect must be cancelled on process background")
+            assertNull(harness.vm.remoteRouteState.value)
+            assertNull(harness.vm.tokenRequest.value)
+        }
+    }
+
+    @Test
+    fun startDiscoveryIsIdempotentWhileActiveAndExposesErrorOnDiscoverUiState() {
+        var providerCalls = 0
+        val liveBeacons = MutableSharedFlow<Datagram>()
+        val provider: () -> Flow<Datagram> = {
+            when (++providerCalls) {
+                1 -> flow { throw IOException("socket bind failed") }
+                else -> liveBeacons
+            }
+        }
+        runVmTest(beaconProvider = provider) { harness ->
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(1, providerCalls)
+            assertNotNull(harness.vm.discoverUiState.value.discoveryError)
+
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(2, providerCalls)
+            assertNull(harness.vm.discoverUiState.value.discoveryError)
+
+            // Repeated startDiscovery() while already active must be idempotent.
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(2, providerCalls, "active discovery must not re-subscribe beacon flow")
+
+            harness.vm.stopDiscovery()
+            runCurrent()
+            harness.vm.startDiscovery()
+            runCurrent()
+            assertEquals(3, providerCalls, "startDiscovery() after stopDiscovery() must start a fresh collector")
+        }
+    }
+
+    @Test
+    fun slicedStateFlowsExposeActiveDeviceTokenRequestWithoutSpuriousActiveDeviceEmissions() {
+        val transport = ScriptedTransport()
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(transportFactory = { _, _ -> transport }) { harness ->
+            val activeEmissions = mutableListOf<FoundDevice?>()
+            val tokenEmissions = mutableListOf<FoundDevice?>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                harness.vm.activeDevice.collect { activeEmissions += it }
+            }
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                harness.vm.tokenRequest.collect { tokenEmissions += it }
+            }
+
+            assertEquals(listOf<FoundDevice?>(null), activeEmissions)
+            assertEquals(listOf<FoundDevice?>(null), tokenEmissions)
+
+            harness.vm.connect(device)
+            runCurrent()
+            assertEquals(device, harness.vm.tokenRequest.value)
+            assertNull(harness.vm.activeDevice.value)
+
+            harness.vm.dismissToken()
+            runCurrent()
+            assertNull(harness.vm.tokenRequest.value)
+
+            harness.vm.requestToken(device)
+            runCurrent()
+            assertEquals(device, harness.vm.tokenRequest.value)
+
+            harness.vm.submitToken(device, "valid-token")
+            runCurrent()
+            assertNull(harness.vm.tokenRequest.value)
+            assertEquals(device, harness.vm.activeDevice.value)
+            assertEquals(listOf(null, device), activeEmissions)
+
+            // Telemetry updates and heartbeats must not re-emit activeDevice.
+            harness.vm.send(Command.Arm)
+            runCurrent()
+            advanceTimeBy(3_500)
+            assertEquals(listOf(null, device), activeEmissions)
+
+            harness.vm.disconnect()
+            runCurrent()
+            assertNull(harness.vm.activeDevice.value)
+            assertEquals(listOf(null, device, null), activeEmissions)
+        }
+    }
+
+    @Test
+    fun onRemoteActionDispatchesSessionAndMotionCommands() {
+        val sentBodies = mutableListOf<String>()
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                sentBodies += body
+                null
+            }
+        }
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            harness.vm.onRemoteAction(RemoteAction.RequestToken)
+            assertNull(harness.vm.tokenRequest.value)
+
+            harness.vm.connect(device)
+            runCurrent()
+
+            harness.vm.onRemoteAction(RemoteAction.RequestToken)
+            assertEquals(device, harness.vm.tokenRequest.value)
+            harness.vm.dismissToken()
+
+            harness.vm.onRemoteAction(RemoteAction.SetReference(10.0, -5.0))
+            harness.vm.onRemoteAction(RemoteAction.Arm)
+            harness.vm.onRemoteAction(RemoteAction.Center)
+            harness.vm.onRemoteAction(RemoteAction.SetSpeed(0.5))
+            runCurrent()
+            assertTrue(sentBodies.any { it.contains("\"reference\"") })
+            assertTrue(harness.vm.uiState.value.sessionState?.owned == true)
+            assertTrue(sentBodies.any { it.contains("\"center\"") })
+            assertTrue(sentBodies.any { it.contains("\"motion\"") })
+
+            harness.vm.onRemoteAction(RemoteAction.Jog(JogVector(0.5, 0.0)))
+            advanceTimeBy(200)
+            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+
+            harness.vm.onRemoteAction(RemoteAction.Jog(JogVector.Zero))
+            advanceTimeBy(100)
+            transport.moving = false
+            advanceTimeBy(200)
+            assertFalse(harness.vm.uiState.value.sessionState?.jogActive == true)
+
+            harness.vm.onRemoteAction(RemoteAction.Nudge(JogVector(-0.5, 0.0)))
+            advanceTimeBy(400)
+            assertTrue(harness.vm.uiState.value.sessionState?.jogActive == true)
+            assertTrue(sentBodies.any { it.contains("-0.5") })
+
+            harness.vm.onRemoteAction(RemoteAction.Stop)
+            runCurrent()
+            assertTrue(transport.stopped)
+
+            harness.vm.onRemoteAction(RemoteAction.Disarm)
+            runCurrent()
+            assertFalse(transport.armed)
+
+            harness.vm.onRemoteAction(RemoteAction.Disconnect)
+            runCurrent()
+            assertNull(harness.vm.activeDevice.value)
+            assertNull(harness.vm.remoteRouteState.value)
+        }
+    }
+
+    @Test
+    fun onRemoteActionDispatchesValidPresetsAndRejectsOutOfBoundsInputs() {
+        val sentBodies = mutableListOf<String>()
+        val transport = ScriptedTransport().apply {
+            onCommand = { body ->
+                sentBodies += body
+                null
+            }
+        }
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(device.key to "valid-token"),
+            transportFactory = { _, _ -> transport },
+        ) { harness ->
+            harness.vm.connect(device)
+            runCurrent()
+            harness.vm.onRemoteAction(RemoteAction.Arm)
+            runCurrent()
+            sentBodies.clear()
+
+            // Invalid coordinates, speed bounds, preset slots/names, and UI-only actions must not dispatch.
+            harness.vm.onRemoteAction(RemoteAction.SetReference(Double.NaN, 0.0))
+            harness.vm.onRemoteAction(RemoteAction.SetReference(0.0, Double.POSITIVE_INFINITY))
+            harness.vm.onRemoteAction(RemoteAction.SetSpeed(Double.NaN))
+            harness.vm.onRemoteAction(RemoteAction.SetSpeed(SPEED_SCALE_MIN - 0.01))
+            harness.vm.onRemoteAction(RemoteAction.SetSpeed(SPEED_SCALE_MAX + 0.01))
+            harness.vm.onRemoteAction(RemoteAction.RecallPreset(-1))
+            harness.vm.onRemoteAction(RemoteAction.RecallPreset(PRESET_SLOTS))
+            harness.vm.onRemoteAction(RemoteAction.SavePreset(-1, "Wide"))
+            harness.vm.onRemoteAction(RemoteAction.SavePreset(PRESET_SLOTS, "Wide"))
+            harness.vm.onRemoteAction(RemoteAction.SavePreset(0, "bad\nname"))
+            harness.vm.onRemoteAction(RemoteAction.ClearPreset(-1))
+            harness.vm.onRemoteAction(RemoteAction.ClearPreset(PRESET_SLOTS))
+            harness.vm.onRemoteAction(RemoteAction.OpenReference)
+            harness.vm.onRemoteAction(RemoteAction.EditPreset(0))
+            runCurrent()
+            assertTrue(sentBodies.isEmpty(), "invalid inputs and UI-only actions must not send commands")
+
+            harness.vm.onRemoteAction(RemoteAction.RecallPreset(0))
+            harness.vm.onRemoteAction(RemoteAction.SavePreset(1, "Wide"))
+            harness.vm.onRemoteAction(RemoteAction.ClearPreset(1))
+            runCurrent()
+            assertTrue(sentBodies.any { it.contains("\"preset_move\"") })
+            assertTrue(sentBodies.any { it.contains("\"preset_save\"") })
+            assertTrue(sentBodies.any { it.contains("\"preset_clear\"") })
+        }
+    }
+
+    @Test
+    fun camxUiStateRejectsMismatchedActiveDeviceAndSessionState() {
+        val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
+        assertFailsWith<IllegalArgumentException> {
+            CamxUiState(activeDevice = device, sessionState = null)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CamxUiState(activeDevice = null, sessionState = SessionState())
         }
     }
 
@@ -1101,6 +1828,8 @@ private class FakeTokenRepository(
     var failNextGet: IOException? = null
     var failNextPut: IOException? = null
     var failNextRemove: IOException? = null
+    var onPut: (() -> Unit)? = null
+    var onRemove: (() -> Unit)? = null
 
     override suspend fun get(deviceKey: String): String? {
         failNextGet?.let {
@@ -1116,6 +1845,7 @@ private class FakeTokenRepository(
             failNextPut = null
             throw it
         }
+        onPut?.invoke()
         tokens[deviceKey] = token
     }
 
@@ -1124,6 +1854,7 @@ private class FakeTokenRepository(
             failNextRemove = null
             throw it
         }
+        onRemove?.invoke()
         tokens.remove(deviceKey)
     }
 }
@@ -1132,8 +1863,10 @@ private class FakeSavedCameraRepository(
     initial: List<Pair<String, Int>> = emptyList(),
 ) : SavedCameraRepository {
     override val addresses = MutableStateFlow(initial)
+    val deferredRemove = mutableMapOf<Pair<String, Int>, CompletableDeferred<Unit>>()
     var failNextAdd: IOException? = null
     var failNextRemove: IOException? = null
+    var onRemove: (() -> Unit)? = null
 
     override suspend fun add(host: String, port: Int) {
         failNextAdd?.let {
@@ -1151,6 +1884,8 @@ private class FakeSavedCameraRepository(
             failNextRemove = null
             throw it
         }
+        deferredRemove.remove(host to port)?.await()
+        onRemove?.invoke()
         addresses.value = addresses.value.filterNot { it == (host to port) }
     }
 }
@@ -1189,7 +1924,7 @@ private class FakeLifecycle(initialState: State) : Lifecycle() {
     }
 }
 
-private class ScriptedTransport : CamxTransport {
+internal class ScriptedTransport : CamxTransport {
     var epoch = 100L
     var seq = 0L
     var armed = false

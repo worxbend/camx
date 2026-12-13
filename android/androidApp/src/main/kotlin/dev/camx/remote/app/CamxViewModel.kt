@@ -1,17 +1,17 @@
 package dev.camx.remote.app
 
-import android.content.Context
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import dev.camx.remote.app.ui.DiscoverAction
 import dev.camx.remote.app.ui.DiscoverUiState
+import dev.camx.remote.app.ui.RemoteAction
 import dev.camx.remote.app.ui.RemoteRouteState
+import dev.camx.remote.app.ui.SIGNAL_FADING_MS
+import dev.camx.remote.app.ui.toDiscoverDeviceItem
 import dev.camx.remote.app.ui.toRemoteRouteState
-import dev.camx.remote.beaconDatagrams
-import dev.camx.remote.camxHttpClient
-import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.CamxTransport
 import dev.camx.remote.client.isValidApiToken
 import dev.camx.remote.discovery.Datagram
@@ -20,13 +20,19 @@ import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.discovery.parseManualAddress
 import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.JogVector
+import dev.camx.remote.protocol.PRESET_SLOTS
+import dev.camx.remote.protocol.SPEED_SCALE_MAX
+import dev.camx.remote.protocol.SPEED_SCALE_MIN
+import dev.camx.remote.protocol.isValidPresetName
 import dev.camx.remote.protocol.parseBeacon
 import dev.camx.remote.session.SessionState
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,25 +40,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
-import kotlin.time.TimeSource
 
-data class CamxUiState(
+internal data class CamxUiState(
     val devices: List<FoundDevice> = emptyList(),
     val discoveryError: String? = null,
     val activeDevice: FoundDevice? = null,
     val sessionState: SessionState? = null,
     val tokenRequest: FoundDevice? = null,
-)
+) {
+    init {
+        require((activeDevice == null) == (sessionState == null)) {
+            "activeDevice and sessionState must be set together"
+        }
+    }
+}
 
 sealed interface CamxUiEffect {
     data class ShowMessage(val text: String) : CamxUiEffect
@@ -64,78 +78,162 @@ class CamxViewModel internal constructor(
     private val beaconFlowProvider: () -> Flow<Datagram>,
     transportFactory: (FoundDevice, String) -> CamxTransport,
     private val clock: () -> Long,
-    processLifecycle: Lifecycle,
+    // Process-scoped ProcessLifecycleOwner lifecycle, never an Activity lifecycle.
+    @Suppress("StaticFieldLeak")
+    private val processLifecycle: Lifecycle,
     onClose: () -> Unit = {},
     cleanupDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     sessionDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : ViewModel() {
     private val registry = DeviceRegistry()
-
-    private val _uiState = MutableStateFlow(CamxUiState())
-    val uiState: StateFlow<CamxUiState> = _uiState.asStateFlow()
-
-    val discoverUiState: StateFlow<DiscoverUiState> = _uiState
-        .map { state -> DiscoverUiState(devices = state.devices, discoveryError = state.discoveryError) }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, DiscoverUiState())
-
-    // Declared before activeDevice so initial route state is populated before navigation renders RemoteScreen.
-    val remoteRouteState: StateFlow<RemoteRouteState?> = _uiState
-        .map { state -> state.activeDevice to state.sessionState }
-        .distinctUntilChanged()
-        .map { (device, session) ->
-            if (device != null && session != null) toRemoteRouteState(device, session) else null
-        }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    val activeDevice: StateFlow<FoundDevice?> = _uiState
-        .map { it.activeDevice }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    val tokenRequest: StateFlow<FoundDevice?> = _uiState
-        .map { it.tokenRequest }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    private val _effects = Channel<CamxUiEffect>(Channel.BUFFERED)
-    val effects: Flow<CamxUiEffect> = _effects.receiveAsFlow()
+    private val _discoveryError = MutableStateFlow<String?>(null)
+    private val _freshnessTick = MutableStateFlow(0L)
+    private val _tokenRequest = MutableStateFlow<FoundDevice?>(null)
 
     private val discoveryJob = SingleFlightJob()
     private val connectJob = SingleFlightJob()
+    private val savedCamerasJob = SingleFlightJob()
+    private val storageMutex = Mutex()
+    private var connectingAttempt: ConnectingAttempt? = null
+    private val connectingDeviceKey: String? get() = connectingAttempt?.deviceKey
 
     private val sessionController = CameraSessionController(
         parentScope = viewModelScope,
         transportFactory = transportFactory,
         clock = clock,
-        processLifecycle = processLifecycle,
-        callbacks = SessionCallbacks(
-            onStateChanged = { state -> _uiState.update { it.copy(sessionState = state) } },
-            onNotice = ::emitMessage,
-            onBackground = ::onProcessBackground,
-            onClose = onClose,
-        ),
+        isForeground = { processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
+        onClose = onClose,
         sessionDispatcher = sessionDispatcher,
         cleanupDispatcher = cleanupDispatcher,
     )
 
-    init {
-        observeRegistryDevices()
-        observeSavedCameras()
+    private val _uiState = MutableStateFlow(CamxUiState())
+    internal val uiState: StateFlow<CamxUiState> = _uiState.asStateFlow()
+
+    val discoverUiState: StateFlow<DiscoverUiState> = combine(
+        registry.devices,
+        _discoveryError,
+        _freshnessTick,
+    ) { devices, discoveryError, _ ->
+        val nowMs = clock()
+        DiscoverUiState(
+            devices = devices.map { toDiscoverDeviceItem(it, nowMs, SIGNAL_FADING_MS) },
+            discoveryError = discoveryError,
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DiscoverUiState())
+
+    internal val remoteRouteState: StateFlow<RemoteRouteState?> = sessionController.activeSession
+        .map { active -> active?.let { toRemoteRouteState(it.device, it.state) } }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val activeDevice: StateFlow<FoundDevice?> = remoteRouteState
+        .map { it?.device }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val tokenRequest: StateFlow<FoundDevice?> = _tokenRequest.asStateFlow()
+
+    // Explicit capacity: Channel.BUFFERED with non-SUSPEND overflow shrinks to capacity 1 in kotlinx.coroutines.
+    private val _effects = Channel<CamxUiEffect>(
+        capacity = EFFECT_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val effects: Flow<CamxUiEffect> = _effects.receiveAsFlow()
+
+    // Process-level, so a rotation does not count as leaving the app.
+    private val foregroundObserver = object : DefaultLifecycleObserver {
+        override fun onStart(owner: LifecycleOwner) {
+            sessionController.onForeground()
+        }
+
+        override fun onStop(owner: LifecycleOwner) {
+            onProcessBackground()
+        }
     }
 
-    fun now(): Long = clock()
+    init {
+        processLifecycle.addObserver(foregroundObserver)
+        observeUiStateSources()
+        observeSessionNotices()
+        ensureSavedCamerasObserved()
+    }
+
+    internal fun onDiscoverAction(action: DiscoverAction) {
+        when (action) {
+            DiscoverAction.StartDiscovery -> startDiscovery()
+            DiscoverAction.StopDiscovery -> stopDiscovery()
+            is DiscoverAction.Connect -> findDevice(action.deviceKey)?.let(::connect)
+            is DiscoverAction.Forget -> findDevice(action.deviceKey)?.let(::forget)
+            is DiscoverAction.AddManual -> {
+                parseManualAddress("${action.host}:${action.port}")?.let { (host, port) ->
+                    addManualDevice(host, port)
+                }
+            }
+        }
+    }
+
+    internal fun onRemoteAction(action: RemoteAction) {
+        when (action) {
+            RemoteAction.Disconnect -> disconnect()
+            RemoteAction.RequestToken -> sessionController.activeSession.value?.device?.let(::requestToken)
+            RemoteAction.Arm -> send(Command.Arm)
+            RemoteAction.Disarm -> send(Command.Disarm)
+            is RemoteAction.SetReference -> {
+                if (action.pan.isFinite() && action.tilt.isFinite()) {
+                    send(Command.Reference(action.pan, action.tilt))
+                }
+            }
+            RemoteAction.Center -> send(Command.Center)
+            is RemoteAction.SetSpeed -> {
+                if (action.speed.isFinite() && action.speed in SPEED_SCALE_MIN..SPEED_SCALE_MAX) {
+                    send(Command.Motion(action.speed))
+                }
+            }
+            is RemoteAction.RecallPreset -> {
+                if (action.slot in 0 until PRESET_SLOTS) {
+                    send(Command.PresetMove(action.slot))
+                }
+            }
+            is RemoteAction.SavePreset -> {
+                if (action.slot in 0 until PRESET_SLOTS && isValidPresetName(action.name)) {
+                    send(Command.PresetSave(action.slot, action.name))
+                }
+            }
+            is RemoteAction.ClearPreset -> {
+                if (action.slot in 0 until PRESET_SLOTS) {
+                    send(Command.PresetClear(action.slot))
+                }
+            }
+            RemoteAction.Stop -> stop()
+            is RemoteAction.Jog -> jog(action.vector)
+            is RemoteAction.Nudge -> nudge(action.vector)
+            RemoteAction.OpenReference,
+            is RemoteAction.EditPreset,
+            -> Unit
+        }
+    }
 
     fun startDiscovery() {
+        ensureSavedCamerasObserved()
         if (discoveryJob.isActive) return
-        _uiState.update { it.copy(discoveryError = null) }
+        setDiscoveryError(null)
         discoveryJob.launchIfIdle(viewModelScope) {
-            val expiryJob = launch {
+            val freshnessJob = launch {
+                var tick = 0L
                 while (isActive) {
-                    registry.expire(clock())
-                    delay(EXPIRY_TICK_MS)
+                    val nowMs = clock()
+                    if (tick % EXPIRY_TICK_DIVISOR == 0L) {
+                        registry.expire(nowMs)
+                    }
+                    if (registry.devices.value.any { !it.isManual }) {
+                        _freshnessTick.value += 1L
+                    }
+                    tick++
+                    delay(FRESHNESS_TICK_MS)
                 }
             }
             try {
@@ -147,11 +245,11 @@ class CamxViewModel internal constructor(
                         registry.onBeacon(beacon, clock())
                     }
             } catch (_: IOException) {
-                _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
+                setDiscoveryError(MSG_DISCOVERY_UNAVAILABLE)
             } catch (_: SecurityException) {
-                _uiState.update { it.copy(discoveryError = MSG_DISCOVERY_UNAVAILABLE) }
+                setDiscoveryError(MSG_DISCOVERY_UNAVAILABLE)
             } finally {
-                expiryJob.cancel()
+                freshnessJob.cancel()
             }
         }
     }
@@ -163,49 +261,79 @@ class CamxViewModel internal constructor(
     /** Returns false when the text is not an IPv4 address with optional port. */
     fun addManual(input: String): Boolean {
         val (host, port) = parseManualAddress(input) ?: return false
+        addManualDevice(host, port)
+        return true
+    }
+
+    private fun addManualDevice(host: String, port: Int) {
         val device = FoundDevice.manual(host, port)
         viewModelScope.launch {
-            try {
-                savedCameras.add(host, port)
-            } catch (_: IOException) {
-                emitMessage(MSG_SAVE_CAMERA_FAILED)
+            var saved = false
+            storageMutex.withLock {
+                try {
+                    savedCameras.add(host, port)
+                    saved = true
+                } catch (_: IOException) {
+                    emitMessage(MSG_SAVE_CAMERA_FAILED)
+                }
+            }
+            if (saved) {
+                ensureSavedCamerasObserved()
             }
         }
         connect(device)
-        return true
     }
+
+    private fun findDevice(deviceKey: String): FoundDevice? =
+        registry.devices.value.firstOrNull { it.key == deviceKey }
 
     /** Removes a camera added by IP from the list, with its stored token. */
     fun forget(device: FoundDevice) {
         if (!device.isManual) return
-        _uiState.update { state ->
-            if (state.tokenRequest?.key == device.key) state.copy(tokenRequest = null) else state
+        if (_tokenRequest.value?.key == device.key) {
+            setTokenRequest(null)
+        }
+        if (connectingDeviceKey == device.key) {
+            cancelConnect()
+        }
+        if (sessionController.activeSession.value?.device?.key == device.key) {
+            disconnect()
         }
         viewModelScope.launch {
-            try {
-                savedCameras.remove(device.host, device.port)
-            } catch (_: IOException) {
-                emitMessage(MSG_FORGET_CAMERA_FAILED)
-                return@launch
+            var removed = false
+            storageMutex.withLock {
+                try {
+                    savedCameras.remove(device.host, device.port)
+                    removed = true
+                } catch (_: IOException) {
+                    emitMessage(MSG_FORGET_CAMERA_FAILED)
+                    return@withLock
+                }
+                try {
+                    tokenRepository.remove(device.key)
+                } catch (_: IOException) {
+                    emitMessage(MSG_REMOVE_TOKEN_FAILED)
+                }
             }
-            try {
-                tokenRepository.remove(device.key)
-            } catch (_: IOException) {
-                emitMessage(MSG_REMOVE_TOKEN_FAILED)
+            if (removed) {
+                ensureSavedCamerasObserved()
             }
         }
     }
 
     fun connect(device: FoundDevice) {
-        connectJob.replace(viewModelScope) {
-            val token = try {
-                tokenRepository.get(device.key)
-            } catch (_: IOException) {
-                emitMessage(MSG_READ_TOKEN_FAILED)
-                null
+        launchConnect(device) {
+            val token = storageMutex.withLock {
+                try {
+                    tokenRepository.get(device.key)
+                } catch (_: IOException) {
+                    emitMessage(MSG_READ_TOKEN_FAILED)
+                    null
+                }
             }
+            ensureActive()
             if (token == null || !isValidApiToken(token)) {
-                _uiState.update { it.copy(tokenRequest = device) }
+                setTokenRequest(device)
             } else {
                 open(device, token)
             }
@@ -213,35 +341,38 @@ class CamxViewModel internal constructor(
     }
 
     fun requestToken(device: FoundDevice) {
-        _uiState.update { it.copy(tokenRequest = device) }
+        setTokenRequest(device)
     }
 
     fun dismissToken() {
-        _uiState.update { it.copy(tokenRequest = null) }
+        setTokenRequest(null)
     }
 
     fun submitToken(device: FoundDevice, token: String) {
-        connectJob.cancel()
+        cancelConnect()
         if (!isValidApiToken(token)) {
             emitMessage(MSG_INVALID_TOKEN)
             return
         }
-        _uiState.update { it.copy(tokenRequest = null) }
-        connectJob.replace(viewModelScope) {
-            try {
-                tokenRepository.put(device.key, token)
-            } catch (_: IOException) {
-                emitMessage(MSG_SAVE_TOKEN_FAILED)
+        setTokenRequest(null)
+        launchConnect(device) {
+            storageMutex.withLock {
+                try {
+                    tokenRepository.put(device.key, token)
+                } catch (_: IOException) {
+                    emitMessage(MSG_SAVE_TOKEN_FAILED)
+                }
             }
+            ensureActive()
             open(device, token)
         }
     }
 
     /** Leaving the remote screen: STOP if this phone could be moving the head. */
     fun disconnect() {
-        connectJob.cancel()
+        cancelConnect()
         sessionController.disconnect()
-        _uiState.update { it.copy(activeDevice = null, sessionState = null) }
+        syncUiState()
     }
 
     fun send(command: Command) {
@@ -262,34 +393,67 @@ class CamxViewModel internal constructor(
     }
 
     override fun onCleared() {
-        connectJob.cancel()
+        processLifecycle.removeObserver(foregroundObserver)
+        cancelConnect()
         stopDiscovery()
+        savedCamerasJob.cancel()
         _effects.close()
         sessionController.clear()
     }
 
     private fun open(device: FoundDevice, token: String) {
         stopDiscovery()
-        sessionController.open(device, token) { initialState ->
-            _uiState.update { it.copy(activeDevice = device, sessionState = initialState) }
-        }
+        sessionController.open(device, token)
+        syncUiState()
     }
 
-    private fun onProcessBackground() {
-        connectJob.cancel()
-        stopDiscovery()
-    }
-
-    private fun observeRegistryDevices() {
-        viewModelScope.launch {
-            registry.devices.collect { devices ->
-                _uiState.update { it.copy(devices = devices) }
+    private fun launchConnect(device: FoundDevice, block: suspend CoroutineScope.() -> Unit) {
+        cancelConnect()
+        val attempt = ConnectingAttempt(device.key)
+        connectingAttempt = attempt
+        connectJob.replace(viewModelScope) {
+            try {
+                block()
+            } finally {
+                if (connectingAttempt === attempt) {
+                    connectingAttempt = null
+                }
             }
         }
     }
 
-    private fun observeSavedCameras() {
+    private fun cancelConnect() {
+        connectingAttempt = null
+        connectJob.cancel()
+    }
+
+    private fun onProcessBackground() {
+        cancelConnect()
+        stopDiscovery()
+        sessionController.onBackground()
+    }
+
+    private fun observeUiStateSources() {
         viewModelScope.launch {
+            merge(
+                registry.devices,
+                _discoveryError,
+                sessionController.activeSession,
+                _tokenRequest,
+            ).collect {
+                syncUiState()
+            }
+        }
+    }
+
+    private fun observeSessionNotices() {
+        viewModelScope.launch {
+            sessionController.notices.collect(::emitMessage)
+        }
+    }
+
+    private fun ensureSavedCamerasObserved() {
+        savedCamerasJob.launchIfIdle(viewModelScope) {
             savedCameras.addresses
                 .catch { e ->
                     if (e is IOException) {
@@ -302,45 +466,47 @@ class CamxViewModel internal constructor(
         }
     }
 
+    private fun setDiscoveryError(error: String?) {
+        _discoveryError.value = error
+        syncUiState()
+    }
+
+    private fun setTokenRequest(device: FoundDevice?) {
+        _tokenRequest.value = device
+        syncUiState()
+    }
+
+    private fun syncUiState() {
+        val active = sessionController.activeSession.value
+        _uiState.value = CamxUiState(
+            devices = registry.devices.value,
+            discoveryError = _discoveryError.value,
+            activeDevice = active?.device,
+            sessionState = active?.state,
+            tokenRequest = _tokenRequest.value,
+        )
+    }
+
     private fun emitMessage(text: String) {
         _effects.trySend(CamxUiEffect.ShowMessage(text))
     }
 
-    companion object {
-        private const val EXPIRY_TICK_MS = 1_000L
+    private class ConnectingAttempt(val deviceKey: String)
 
-        private const val MSG_DISCOVERY_UNAVAILABLE =
+    private companion object {
+        const val FRESHNESS_TICK_MS = 500L
+        const val EXPIRY_TICK_DIVISOR = 2L
+        const val EFFECT_BUFFER_CAPACITY = 64
+
+        const val MSG_DISCOVERY_UNAVAILABLE =
             "Automatic discovery is unavailable on this network. Add the camera by IP."
-        private const val MSG_INVALID_TOKEN =
+        const val MSG_INVALID_TOKEN =
             "API token must contain printable ASCII characters without spaces."
-        private const val MSG_READ_CAMERAS_FAILED = "Could not load saved cameras."
-        private const val MSG_SAVE_CAMERA_FAILED = "Could not save camera on this device."
-        private const val MSG_FORGET_CAMERA_FAILED = "Could not remove saved camera."
-        private const val MSG_READ_TOKEN_FAILED = "Could not read saved API token."
-        private const val MSG_SAVE_TOKEN_FAILED = "Could not save API token on this device."
-        private const val MSG_REMOVE_TOKEN_FAILED = "Could not remove saved API token."
-
-        fun factory(context: Context): ViewModelProvider.Factory {
-            val appContext = context.applicationContext ?: context
-            return object : ViewModelProvider.Factory {
-                @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    require(modelClass.isAssignableFrom(CamxViewModel::class.java)) {
-                        "Unsupported ViewModel class: ${modelClass.name}"
-                    }
-                    val origin = TimeSource.Monotonic.markNow()
-                    val http = camxHttpClient()
-                    return CamxViewModel(
-                        tokenRepository = TokenStore(appContext),
-                        savedCameras = SavedCameras(appContext),
-                        beaconFlowProvider = { beaconDatagrams(appContext) },
-                        transportFactory = { device, token -> CamxClient(http, device.baseUrl, token) },
-                        clock = { origin.elapsedNow().inWholeMilliseconds },
-                        processLifecycle = ProcessLifecycleOwner.get().lifecycle,
-                        onClose = http::close,
-                    ) as T
-                }
-            }
-        }
+        const val MSG_READ_CAMERAS_FAILED = "Could not load saved cameras."
+        const val MSG_SAVE_CAMERA_FAILED = "Could not save camera on this device."
+        const val MSG_FORGET_CAMERA_FAILED = "Could not remove saved camera."
+        const val MSG_READ_TOKEN_FAILED = "Could not read saved API token."
+        const val MSG_SAVE_TOKEN_FAILED = "Could not save API token on this device."
+        const val MSG_REMOVE_TOKEN_FAILED = "Could not remove saved API token."
     }
 }

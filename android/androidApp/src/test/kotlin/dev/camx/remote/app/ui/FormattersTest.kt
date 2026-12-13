@@ -38,7 +38,13 @@ class FormattersTest {
     }
 
     @Test
-    fun formatDegrees_handlesNonFiniteAndRejectsNegativeDecimals() {
+    fun formatDegrees_handlesNonFiniteExtremeValuesAndRejectsNegativeDecimals() {
+        assertEquals("+10000.0°", formatDegrees(MAX_DISPLAY_DEGREES))
+        assertEquals("\u221210000.0°", formatDegrees(-MAX_DISPLAY_DEGREES))
+        assertEquals(UNKNOWN_READOUT, formatDegrees(MAX_DISPLAY_DEGREES + 0.1))
+        assertEquals(UNKNOWN_READOUT, formatDegrees(-MAX_DISPLAY_DEGREES - 0.1))
+        assertEquals(UNKNOWN_READOUT, formatDegrees(1e300))
+        assertEquals(UNKNOWN_READOUT, formatDegrees(-1e300))
         assertEquals(UNKNOWN_READOUT, formatDegrees(Double.NaN))
         assertEquals(UNKNOWN_READOUT, formatDegrees(Double.POSITIVE_INFINITY))
         assertEquals(UNKNOWN_READOUT, formatDegrees(Double.NEGATIVE_INFINITY))
@@ -46,30 +52,46 @@ class FormattersTest {
     }
 
     @Test
-    fun formatAngleInput_usesAsciiMinusAndUsDecimal() {
+    fun formatAngleInput_usesAsciiMinusUsDecimalAndBoundsExtremeValues() {
         assertEquals("0.00", formatAngleInput(0.0))
         assertEquals("0.00", formatAngleInput(-0.0))
         assertEquals("0.00", formatAngleInput(-0.001))
         assertEquals("-12.35", formatAngleInput(-12.346))
         assertEquals("45.50", formatAngleInput(45.5))
+        assertEquals("10000.00", formatAngleInput(MAX_DISPLAY_DEGREES))
+        assertEquals("-10000.00", formatAngleInput(-MAX_DISPLAY_DEGREES))
+        assertEquals("0.00", formatAngleInput(MAX_DISPLAY_DEGREES + 0.1))
+        assertEquals("0.00", formatAngleInput(-MAX_DISPLAY_DEGREES - 0.1))
+        assertEquals("0.00", formatAngleInput(1e300))
+        assertEquals("0.00", formatAngleInput(-1e300))
         assertEquals("0.00", formatAngleInput(Double.NaN))
     }
 
     @Test
-    fun formatEtaSeconds_usesUsDecimalAndClampsInvalidInputs() {
+    fun formatEtaSeconds_usesUsDecimalAndClampsInvalidAndExtremeInputs() {
         assertEquals("0.0", formatEtaSeconds(0.0))
         assertEquals("0.0", formatEtaSeconds(-0.0))
         assertEquals("0.0", formatEtaSeconds(-3.2))
         assertEquals("1.3", formatEtaSeconds(1.26))
+        assertEquals("9999.9", formatEtaSeconds(MAX_DISPLAY_ETA_SECONDS))
+        assertEquals("9999.9", formatEtaSeconds(10_000.0))
+        assertEquals("9999.9", formatEtaSeconds(1e300))
+        assertEquals("0.0", formatEtaSeconds(-1e300))
         assertEquals("0.0", formatEtaSeconds(Double.NaN))
         assertEquals("0.0", formatEtaSeconds(Double.POSITIVE_INFINITY))
+        assertEquals("0.0", formatEtaSeconds(Double.NEGATIVE_INFINITY))
     }
 
     @Test
-    fun formatDegPerSecond_guardsNonFiniteAndUsesUsDecimal() {
+    fun formatDegPerSecond_guardsNonFiniteExtremeValuesAndUsesUsDecimal() {
         assertEquals("0.0°/s", formatDegPerSecond(0.0))
         assertEquals("0.0°/s", formatDegPerSecond(-0.0))
         assertEquals("45.3°/s", formatDegPerSecond(45.26))
+        assertEquals("10000.0°/s", formatDegPerSecond(MAX_DISPLAY_SPEED_DEG_PER_S))
+        assertEquals(UNKNOWN_READOUT, formatDegPerSecond(MAX_DISPLAY_SPEED_DEG_PER_S + 0.1))
+        assertEquals(UNKNOWN_READOUT, formatDegPerSecond(-MAX_DISPLAY_SPEED_DEG_PER_S - 0.1))
+        assertEquals(UNKNOWN_READOUT, formatDegPerSecond(1e300))
+        assertEquals(UNKNOWN_READOUT, formatDegPerSecond(-1e300))
         assertEquals(UNKNOWN_READOUT, formatDegPerSecond(Double.NaN))
         assertEquals(UNKNOWN_READOUT, formatDegPerSecond(Double.POSITIVE_INFINITY))
         assertEquals(UNKNOWN_READOUT, formatDegPerSecond(Double.NEGATIVE_INFINITY))
@@ -89,6 +111,20 @@ class FormattersTest {
         assertNull(parseAngleInRange("abc", -170.0, 170.0))
         assertNull(parseAngleInRange("0", 50.0, -30.0))
         assertNull(parseAngleInRange("0", Double.NaN, 50.0))
+    }
+
+    @Test
+    fun speedScalePercent_clampsToProtocolRangeAndFallsBackOnNonFinite() {
+        assertEquals(5, speedScalePercent(SPEED_SCALE_MIN))
+        assertEquals(50, speedScalePercent(0.5))
+        assertEquals(12, speedScalePercent(0.124))
+        assertEquals(13, speedScalePercent(0.126))
+        assertEquals(100, speedScalePercent(SPEED_SCALE_MAX))
+        assertEquals(5, speedScalePercent(-1e300))
+        assertEquals(100, speedScalePercent(1e300))
+        assertEquals(100, speedScalePercent(Double.NaN))
+        assertEquals(100, speedScalePercent(Double.POSITIVE_INFINITY))
+        assertEquals(100, speedScalePercent(Double.NEGATIVE_INFINITY))
     }
 
     @Test
@@ -140,6 +176,20 @@ class FormattersTest {
             "Full pad: pan 3.0°/s · tilt 2.0°/s",
             formatFullPadSpeedSummary(panMaxSpeed = 60.0, tiltMaxSpeed = 40.0, scale = -1e308),
         )
+
+        // Axis speeds at the display ceiling remain formatted; extreme finite LAN values omit the summary.
+        assertEquals(
+            "Full pad: pan 10000.0°/s · tilt 10000.0°/s",
+            formatFullPadSpeedSummary(
+                panMaxSpeed = MAX_DISPLAY_SPEED_DEG_PER_S,
+                tiltMaxSpeed = MAX_DISPLAY_SPEED_DEG_PER_S,
+                scale = SPEED_SCALE_MAX,
+            ),
+        )
+        assertNull(formatFullPadSpeedSummary(panMaxSpeed = MAX_DISPLAY_SPEED_DEG_PER_S + 0.1, tiltMaxSpeed = 40.0, scale = 0.5))
+        assertNull(formatFullPadSpeedSummary(panMaxSpeed = 60.0, tiltMaxSpeed = MAX_DISPLAY_SPEED_DEG_PER_S + 0.1, scale = 0.5))
+        assertNull(formatFullPadSpeedSummary(panMaxSpeed = 1e300, tiltMaxSpeed = 40.0, scale = 0.5))
+        assertNull(formatFullPadSpeedSummary(panMaxSpeed = 60.0, tiltMaxSpeed = 1e300, scale = 0.5))
 
         // Zero, negative, or non-finite inputs omit the summary.
         assertNull(formatFullPadSpeedSummary(panMaxSpeed = 0.0, tiltMaxSpeed = 40.0, scale = 0.5))

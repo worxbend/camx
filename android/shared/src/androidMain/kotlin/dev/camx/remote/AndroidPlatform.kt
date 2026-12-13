@@ -13,8 +13,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
@@ -25,6 +27,8 @@ import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.net.SocketTimeoutException
+
+private const val SOCKET_SO_TIMEOUT_MS = 1_000
 
 /** OkHttp must not silently retry a POST on a broken connection: mutations are never retried. */
 fun camxHttpClient(): HttpClient = HttpClient(OkHttp) {
@@ -60,19 +64,14 @@ internal fun udpBeaconDatagrams(
     acquireLock: () -> WifiManager.MulticastLock? = { null },
     onBound: (Int) -> Unit = {},
 ): Flow<Datagram> = flow {
-    var lock: WifiManager.MulticastLock? = null
+    currentCoroutineContext().ensureActive()
+    val lock = acquireLock()
     var socket: DatagramSocket? = null
     try {
-        lock = acquireLock()
-        val udpSocket = DatagramSocket(null).apply {
-            reuseAddress = true
-            broadcast = true
-            soTimeout = 1_000
-        }
-        socket = udpSocket
+        val udpSocket = openBroadcastSocket().also { socket = it }
         coroutineScope {
-            // Unconfined cancellation closes the socket immediately so receive() wakes without waiting for soTimeout.
-            val closer = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            // Close on ioDispatcher so receive() wakes promptly without blocking the cancelling thread (e.g. Main).
+            val closer = launch(ioDispatcher, start = CoroutineStart.UNDISPATCHED) {
                 try {
                     awaitCancellation()
                 } finally {
@@ -81,27 +80,11 @@ internal fun udpBeaconDatagrams(
             }
             try {
                 ensureActive()
-                try {
-                    udpSocket.bind(InetSocketAddress(port))
-                } catch (e: SocketException) {
-                    if (!isActive) return@coroutineScope
-                    throw e
-                }
+                udpSocket.bind(InetSocketAddress(port))
                 onBound(udpSocket.localPort)
-                val buffer = ByteArray(BEACON_MAX_BYTES * 2) // room to see (and drop) oversize packets
-                while (isActive) {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    try {
-                        udpSocket.receive(packet)
-                    } catch (_: SocketTimeoutException) {
-                        continue
-                    } catch (e: SocketException) {
-                        if (!isActive) break
-                        throw e
-                    }
-                    val host = (packet.address as? Inet4Address)?.hostAddress ?: continue
-                    emit(Datagram(buffer.copyOf(packet.length), host))
-                }
+                receiveBeaconLoop(udpSocket)
+            } catch (e: SocketException) {
+                if (isActive) throw e
             } finally {
                 closer.cancel()
             }
@@ -111,6 +94,27 @@ internal fun udpBeaconDatagrams(
         if (lock?.isHeld == true) closeQuietly { lock.release() }
     }
 }.flowOn(ioDispatcher)
+
+private fun openBroadcastSocket(): DatagramSocket = DatagramSocket(null).apply {
+    reuseAddress = true
+    broadcast = true
+    soTimeout = SOCKET_SO_TIMEOUT_MS
+}
+
+private suspend fun FlowCollector<Datagram>.receiveBeaconLoop(socket: DatagramSocket) {
+    // Allocate 2x the protocol max so oversize packets arrive intact and are rejected instead of truncated.
+    val buffer = ByteArray(BEACON_MAX_BYTES * 2)
+    while (currentCoroutineContext().isActive) {
+        val packet = DatagramPacket(buffer, buffer.size)
+        try {
+            socket.receive(packet)
+        } catch (_: SocketTimeoutException) {
+            continue
+        }
+        val host = (packet.address as? Inet4Address)?.hostAddress ?: continue
+        emit(Datagram(buffer.copyOf(packet.length), host))
+    }
+}
 
 private inline fun closeQuietly(action: () -> Unit) {
     try {

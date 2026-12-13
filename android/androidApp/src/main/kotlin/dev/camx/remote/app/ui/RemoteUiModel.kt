@@ -1,6 +1,7 @@
 package dev.camx.remote.app.ui
 
 import androidx.compose.runtime.Immutable
+import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
 import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.protocol.Axis
 import dev.camx.remote.protocol.DeviceState
@@ -17,13 +18,45 @@ private const val DEFAULT_PAN_LIMIT = 170.0
 private const val DEFAULT_TILT_MIN = -30.0
 private const val DEFAULT_TILT_MAX = 50.0
 private const val ETA_DISPLAY_THRESHOLD_S = 0.05
+internal const val SIGNAL_FADING_MS = 2_500L
+
+@Immutable
+data class DiscoverDeviceItem(
+    val key: String,
+    val name: String,
+    val detail: String,
+    val isManual: Boolean,
+    val isFading: Boolean,
+)
+
+internal fun toDiscoverDeviceItem(
+    device: FoundDevice,
+    nowMs: Long,
+    fadingThresholdMs: Long = SIGNAL_FADING_MS,
+): DiscoverDeviceItem {
+    val origin = if (device.isManual) "saved, added by IP" else device.firmware
+    val endpoint = if (device.port != DEFAULT_HTTP_PORT) "${device.host}:${device.port}" else device.host
+    val detail = when {
+        endpoint.isEmpty() -> origin
+        origin.isEmpty() -> endpoint
+        else -> "$endpoint · $origin"
+    }
+    val lastSeenMs = device.lastSeenMs
+    return DiscoverDeviceItem(
+        key = device.key,
+        name = device.name,
+        detail = detail,
+        isManual = device.isManual,
+        isFading = lastSeenMs != null && nowMs - lastSeenMs >= fadingThresholdMs,
+    )
+}
 
 @Immutable
 class DiscoverUiState(
-    devices: List<FoundDevice> = emptyList(),
+    devices: List<DiscoverDeviceItem> = emptyList(),
     val discoveryError: String? = null,
 ) {
-    val devices: List<FoundDevice> = devices.toList()
+    val devices: List<DiscoverDeviceItem> = devices.toList()
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -106,14 +139,7 @@ data class ControlsState(
     val canCenter: Boolean,
     val supportsV11: Boolean,
     val speed: SpeedControlState,
-) {
-    val canAdjustSpeed: Boolean get() = speed.canAdjustSpeed
-    val speedScale: Double get() = speed.speedScale
-    val speedPercentLabel: String get() = speed.speedPercentLabel
-    val panMaxSpeed: Double get() = speed.panMaxSpeed
-    val tiltMaxSpeed: Double get() = speed.tiltMaxSpeed
-    val fullPadSpeedSummary: String? get() = speed.fullPadSpeedSummary
-}
+)
 
 @Immutable
 class PresetsUiState(
@@ -155,8 +181,16 @@ data class ReferenceDialogState(
     val lastPose: Pose,
 )
 
+internal enum class PresetEditAvailability {
+    Connecting,
+    UnsupportedFirmware,
+    Offline,
+    NeedsReferenceOrRest,
+    Ready,
+}
+
 @Immutable
-data class RemoteUiModel(
+internal data class RemoteUiModel(
     val topBar: RemoteTopBarState,
     val showUnauthorizedBanner: Boolean,
     val statusRow: StatusRowState,
@@ -164,19 +198,11 @@ data class RemoteUiModel(
     val jogPad: JogPadState,
     val controls: ControlsState,
     val presets: PresetsUiState,
-    val canSavePreset: Boolean,
-) {
-    val canJog: Boolean get() = jogPad.canJog
-    val jogHint: String get() = jogPad.jogHint
-    val canArm: Boolean get() = controls.canArm
-    val canDisarm: Boolean get() = controls.canDisarm
-    val canReference: Boolean get() = controls.canReference
-    val canCenter: Boolean get() = controls.canCenter
-    val supportsV11: Boolean get() = controls.supportsV11
-}
+    val presetEditAvailability: PresetEditAvailability,
+)
 
 @Immutable
-data class RemoteRouteState(
+internal data class RemoteRouteState(
     val device: FoundDevice,
     val uiModel: RemoteUiModel,
     val referenceDialog: ReferenceDialogState?,
@@ -203,11 +229,7 @@ internal fun toRemoteUiModel(device: FoundDevice, session: SessionState): Remote
     val controls = buildControlsState(state = state, onlineState = onlineState, owned = session.owned)
     val canJog = onlineState != null && session.owned && onlineState.armed && !onlineState.stopped
     val jogHint = computeJogHint(session, state)
-    val canSavePreset = onlineState != null &&
-        controls.supportsV11 &&
-        onlineState.referenced &&
-        !onlineState.moving &&
-        !onlineState.jogging
+    val presetEditAvailability = computePresetEditAvailability(session, state)
 
     return RemoteUiModel(
         topBar = buildTopBarState(device, session),
@@ -222,8 +244,24 @@ internal fun toRemoteUiModel(device: FoundDevice, session: SessionState): Remote
             canEditPreset = onlineState != null && controls.supportsV11,
             supportsV11 = controls.supportsV11,
         ),
-        canSavePreset = canSavePreset,
+        presetEditAvailability = presetEditAvailability,
     )
+}
+
+private fun computePresetEditAvailability(
+    session: SessionState,
+    state: DeviceState?,
+): PresetEditAvailability = when {
+    session.link == Link.Connecting || (session.link == Link.Online && state == null) ->
+        PresetEditAvailability.Connecting
+    state != null && !state.supportsV11 ->
+        PresetEditAvailability.UnsupportedFirmware
+    session.link != Link.Online || state == null ->
+        PresetEditAvailability.Offline
+    !state.referenced || state.moving || state.jogging ->
+        PresetEditAvailability.NeedsReferenceOrRest
+    else ->
+        PresetEditAvailability.Ready
 }
 
 private fun buildTopBarState(device: FoundDevice, session: SessionState): RemoteTopBarState =

@@ -14,6 +14,8 @@ private const val MAX_IPV6_LITERAL_LENGTH = 39
 private const val IPV6_GROUP_COUNT = 8
 private const val IPV6_GROUP_MAX_DIGITS = 4
 
+private val beaconId = Regex("[0-9a-f]{12}")
+
 /** One UDP discovery beacon. The host is the datagram source address. */
 data class Beacon(
     val id: String,
@@ -22,9 +24,22 @@ data class Beacon(
     val firmware: String,
     val host: String,
     val httpPort: Int,
-)
-
-private val beaconId = Regex("[0-9a-f]{12}")
+) {
+    init {
+        require(beaconId.matches(id)) { "beacon id must be 12 lowercase hex digits" }
+        require(name.isNotBlank() && name.isBoundedPrintableAscii()) {
+            "beacon name must be non-blank printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
+        require(model.isNotBlank() && model.isBoundedPrintableAscii()) {
+            "beacon model must be non-blank printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
+        require(firmware.isBoundedPrintableAscii()) {
+            "beacon firmware must be printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
+        }
+        require(isValidSourceHost(host)) { "beacon host must be a valid IPv4 or bracketless IPv6 address" }
+        require(httpPort in VALID_PORT_RANGE) { "beacon httpPort out of range" }
+    }
+}
 
 /** Returns null for anything that is not a camx==1 API v1 beacon object under 256 bytes. */
 fun parseBeacon(payload: ByteArray, sourceHost: String): Beacon? {

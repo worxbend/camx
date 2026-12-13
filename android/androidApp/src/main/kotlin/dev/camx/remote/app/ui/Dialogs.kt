@@ -5,15 +5,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.semantics
@@ -107,11 +110,18 @@ fun ReferenceDialog(
     lastPose: Pose,
     onDismiss: () -> Unit,
     onConfirm: (Double, Double) -> Unit,
+    canReference: Boolean = true,
 ) {
     var pan by rememberSaveable { mutableStateOf("0") }
     var tilt by rememberSaveable { mutableStateOf("0") }
     val panValue = parseAngleInRange(pan, panAxis.minimum, panAxis.maximum)
     val tiltValue = parseAngleInRange(tilt, tiltAxis.minimum, tiltAxis.maximum)
+    val canConfirm = canReference && panValue != null && tiltValue != null
+    val submitReference = {
+        if (canReference && panValue != null && tiltValue != null) {
+            onConfirm(panValue, tiltValue)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -125,20 +135,32 @@ fun ReferenceDialog(
                     "1. With the motors released, turn the head by hand to a known position, usually straight ahead and level.\n" +
                         "2. Enter the angles it points at now. The camera trusts these numbers; nothing is measured.",
                 )
+                if (!canReference) {
+                    Text(
+                        text = "Reference is unavailable while the motors are armed or the camera is offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (lastPose.valid) {
-                    AssistChip(
+                    OutlinedButton(
                         onClick = {
                             pan = formatAngleInput(lastPose.pan)
                             tilt = formatAngleInput(lastPose.tilt)
                         },
-                        label = { Text("Use last rest pose ${formatDegrees(lastPose.pan)} / ${formatDegrees(lastPose.tilt)}") },
-                    )
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("Use last rest pose ${formatDegrees(lastPose.pan)} / ${formatDegrees(lastPose.tilt)}")
+                    }
                 }
                 AngleField(
                     label = "Pan °",
                     value = pan,
                     axis = panAxis,
                     onChange = { pan = it },
+                    imeAction = ImeAction.Next,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 AngleField(
@@ -146,14 +168,16 @@ fun ReferenceDialog(
                     value = tilt,
                     axis = tiltAxis,
                     onChange = { tilt = it },
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submitReference() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { if (panValue != null && tiltValue != null) onConfirm(panValue, tiltValue) },
-                enabled = panValue != null && tiltValue != null,
+                onClick = submitReference,
+                enabled = canConfirm,
             ) { Text("Head is aligned") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
@@ -168,6 +192,8 @@ private fun AngleField(
     axis: Axis,
     onChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    imeAction: ImeAction = ImeAction.Done,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
     val valid = parseAngleInRange(value, axis.minimum, axis.maximum) != null
     val rangeText = "${formatDegrees(axis.minimum, 0)} … ${formatDegrees(axis.maximum, 0)}"
@@ -187,42 +213,81 @@ private fun AngleField(
                     .size(48.dp)
                     .semantics { contentDescription = "Toggle sign for $label" },
             ) {
-                Text("±", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "±",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.clearAndSetSemantics {},
+                )
             }
         },
         // KeyboardType.Decimal omits the minus key on several Android IMEs; filter Text input instead.
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Text,
             autoCorrectEnabled = false,
-            imeAction = ImeAction.Done,
+            imeAction = imeAction,
         ),
+        keyboardActions = keyboardActions,
         shape = MaterialTheme.shapes.large,
         modifier = modifier.semantics { if (!valid) error(errorText) },
     )
 }
 
+private data class PresetDialogPolicy(
+    val guidance: String,
+    val textFieldEnabled: Boolean,
+    val canSave: Boolean,
+    val canClear: Boolean,
+)
+
+private fun PresetEditAvailability.toDialogPolicy(): PresetDialogPolicy = when (this) {
+    PresetEditAvailability.Connecting -> PresetDialogPolicy(
+        guidance = "Connecting to the camera…",
+        textFieldEnabled = false,
+        canSave = false,
+        canClear = false,
+    )
+    PresetEditAvailability.UnsupportedFirmware -> PresetDialogPolicy(
+        guidance = "Firmware 1.1.0 or newer is required to save or clear presets.",
+        textFieldEnabled = false,
+        canSave = false,
+        canClear = false,
+    )
+    PresetEditAvailability.Offline -> PresetDialogPolicy(
+        guidance = "Camera offline. Reconnect to save or clear presets.",
+        textFieldEnabled = false,
+        canSave = false,
+        canClear = false,
+    )
+    PresetEditAvailability.NeedsReferenceOrRest -> PresetDialogPolicy(
+        guidance = "To save, the head must be referenced and at rest.",
+        textFieldEnabled = true,
+        canSave = false,
+        canClear = true,
+    )
+    PresetEditAvailability.Ready -> PresetDialogPolicy(
+        guidance = "Save where the head points now.",
+        textFieldEnabled = true,
+        canSave = true,
+        canClear = true,
+    )
+}
+
 /** Long-press on a preset: save the present pose under a name, or clear the slot. */
 @Composable
-fun PresetDialog(
+internal fun PresetDialog(
     slot: Int,
     preset: Preset,
-    canSave: Boolean,
-    supportsV11: Boolean,
+    availability: PresetEditAvailability,
     onSave: (String) -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit,
-    canClear: Boolean = supportsV11,
 ) {
     var name by rememberSaveable(slot) { mutableStateOf(preset.name.take(PRESET_NAME_MAX)) }
     val nameOk = isValidPresetName(name)
-    val saveEnabled = supportsV11 && canSave && nameOk
+    val policy = availability.toDialogPolicy()
+    val saveEnabled = policy.canSave && nameOk
     val helperText = "Up to $PRESET_NAME_MAX characters, no quotes or backslashes"
     val errorText = "Use up to $PRESET_NAME_MAX printable ASCII characters without quotes or backslashes."
-    val guidance = when {
-        !supportsV11 -> "Firmware 1.1.0 or newer is required to save or clear presets."
-        canSave -> "Save where the head points now."
-        else -> "To save, the head must be referenced and at rest."
-    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -232,12 +297,12 @@ fun PresetDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(guidance)
+                Text(policy.guidance)
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it.take(PRESET_NAME_MAX) },
                     label = { Text("Name (optional)") },
-                    enabled = supportsV11,
+                    enabled = policy.textFieldEnabled,
                     singleLine = true,
                     isError = !nameOk,
                     supportingText = { Text(if (nameOk) helperText else errorText) },
@@ -259,9 +324,12 @@ fun PresetDialog(
             }
         },
         dismissButton = {
-            Row {
-                if (preset.valid && canClear) {
-                    TextButton(onClick = onClear) { Text("Clear") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (preset.valid && policy.canClear) {
+                    TextButton(
+                        onClick = onClear,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text("Clear") }
                 }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
             }
@@ -346,8 +414,7 @@ private fun PresetDialogPreview() {
             PresetDialog(
                 slot = 1,
                 preset = Preset(valid = true, pan = -45.0, tilt = 10.0, name = "Desk"),
-                canSave = true,
-                supportsV11 = true,
+                availability = PresetEditAvailability.Ready,
                 onSave = {},
                 onClear = {},
                 onDismiss = {},

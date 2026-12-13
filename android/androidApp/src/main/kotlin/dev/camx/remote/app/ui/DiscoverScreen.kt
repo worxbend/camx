@@ -40,10 +40,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -57,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
@@ -66,17 +65,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
-import dev.camx.remote.discovery.DEFAULT_HTTP_PORT
-import dev.camx.remote.discovery.FoundDevice
-import kotlinx.coroutines.delay
+import dev.camx.remote.discovery.parseManualAddress
 
-private const val FRESHNESS_TICK_MS = 500L
-private const val SIGNAL_FADING_MS = 2_500L
 private val MAX_CONTENT_WIDTH = 680.dp
+private val ItemWidthModifier = Modifier
+    .widthIn(max = MAX_CONTENT_WIDTH)
+    .fillMaxWidth()
 
 private const val IP_ERROR_TEXT = "Enter an IPv4 address, optionally with :port"
 
@@ -86,88 +81,76 @@ private const val ITEM_DEVICE = "device"
 private const val ITEM_DISCOVERY_ERROR = "discovery_error"
 private const val ITEM_MANUAL_ADD = "manual_add"
 
+@Immutable
+internal sealed interface DiscoverAction {
+    data object StartDiscovery : DiscoverAction
+    data object StopDiscovery : DiscoverAction
+    data class Connect(val deviceKey: String) : DiscoverAction
+    data class Forget(val deviceKey: String) : DiscoverAction
+    data class AddManual(val host: String, val port: Int) : DiscoverAction
+}
+
 @Composable
-fun DiscoverScreen(
+internal fun DiscoverScreen(
     uiState: DiscoverUiState,
-    now: () -> Long,
     snackbarHostState: SnackbarHostState?,
-    onStartDiscovery: () -> Unit,
-    onStopDiscovery: () -> Unit,
-    onConnect: (FoundDevice) -> Unit,
-    onForget: (FoundDevice) -> Unit,
-    onAddManual: (String) -> Boolean,
+    onAction: (DiscoverAction) -> Unit,
     isActive: Boolean = true,
 ) {
-    val latestStartDiscovery by rememberUpdatedState(onStartDiscovery)
-    val latestStopDiscovery by rememberUpdatedState(onStopDiscovery)
-    val latestNow by rememberUpdatedState(now)
+    val latestOnAction by rememberUpdatedState(onAction)
 
     // Key on isActive so returning mid-crossfade (while still composed) restarts UDP discovery.
     LifecycleStartEffect(isActive) {
         if (isActive) {
-            latestStartDiscovery()
+            latestOnAction(DiscoverAction.StartDiscovery)
         }
         onStopOrDispose {
             if (isActive) {
-                latestStopDiscovery()
-            }
-        }
-    }
-
-    val hasBeaconDevices = remember(uiState.devices) { uiState.devices.any { !it.isManual } }
-    val currentTimeMs = remember { mutableLongStateOf(latestNow()) }
-    val nowProvider = remember(currentTimeMs) { { currentTimeMs.longValue } }
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    LaunchedEffect(lifecycleOwner, isActive, hasBeaconDevices) {
-        if (!isActive || !hasBeaconDevices) return@LaunchedEffect
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                currentTimeMs.longValue = latestNow()
-                delay(FRESHNESS_TICK_MS)
+                latestOnAction(DiscoverAction.StopDiscovery)
             }
         }
     }
 
     DiscoverContent(
         uiState = uiState,
-        nowProvider = nowProvider,
         snackbarHostState = snackbarHostState,
-        onConnect = onConnect,
-        onForget = onForget,
-        onAddManual = onAddManual,
+        onAction = onAction,
     )
 }
 
 @Composable
-fun DiscoverContent(
+internal fun DiscoverContent(
     uiState: DiscoverUiState,
-    nowProvider: () -> Long,
     snackbarHostState: SnackbarHostState?,
-    onConnect: (FoundDevice) -> Unit,
-    onForget: (FoundDevice) -> Unit,
-    onAddManual: (String) -> Boolean,
+    onAction: (DiscoverAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val devices = uiState.devices
     val discoveryError = uiState.discoveryError
     val beaconCount = remember(devices) { devices.count { !it.isManual } }
     val layoutDirection = LocalLayoutDirection.current
+    val contentInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout)
+    val onConnect = remember(onAction) { { key: String -> onAction(DiscoverAction.Connect(key)) } }
+    val onForget = remember(onAction) { { key: String -> onAction(DiscoverAction.Forget(key)) } }
+    val onAddManual = remember(onAction) {
+        { host: String, port: Int -> onAction(DiscoverAction.AddManual(host, port)) }
+    }
 
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout),
+        contentWindowInsets = contentInsets,
         snackbarHost = {
             snackbarHostState?.let { hostState ->
-                SnackbarHost(hostState, modifier = Modifier.imePadding())
+                SnackbarHost(
+                    hostState = hostState,
+                    modifier = Modifier
+                        .consumeWindowInsets(contentInsets)
+                        .imePadding(),
+                )
             }
         },
     ) { padding ->
-        val itemWidth = Modifier
-            .widthIn(max = MAX_CONTENT_WIDTH)
-            .fillMaxWidth()
-
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -183,7 +166,7 @@ fun DiscoverContent(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item(key = ITEM_HEADER, contentType = ITEM_HEADER) {
-                Column(itemWidth.padding(horizontal = 4.dp)) {
+                Column(ItemWidthModifier.padding(horizontal = 4.dp)) {
                     Text(
                         "CAMX Remote",
                         style = MaterialTheme.typography.displaySmall,
@@ -200,7 +183,7 @@ fun DiscoverContent(
                 SearchingHeader(
                     count = beaconCount,
                     isSearching = discoveryError == null,
-                    modifier = itemWidth,
+                    modifier = ItemWidthModifier,
                 )
             }
             items(
@@ -210,10 +193,9 @@ fun DiscoverContent(
             ) { device ->
                 DeviceCard(
                     device = device,
-                    nowProvider = nowProvider,
-                    onClick = { onConnect(device) },
-                    onForget = { onForget(device) },
-                    modifier = itemWidth.animateItem(),
+                    onConnect = onConnect,
+                    onForget = onForget,
+                    modifier = ItemWidthModifier.animateItem(),
                 )
             }
             discoveryError?.let { error ->
@@ -222,12 +204,12 @@ fun DiscoverContent(
                         text = error,
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = itemWidth.semantics { liveRegion = LiveRegionMode.Assertive },
+                        modifier = ItemWidthModifier.semantics { liveRegion = LiveRegionMode.Assertive },
                     )
                 }
             }
             item(key = ITEM_MANUAL_ADD, contentType = ITEM_MANUAL_ADD) {
-                ManualAddCard(onAdd = onAddManual, modifier = itemWidth)
+                ManualAddCard(onAdd = onAddManual, modifier = ItemWidthModifier)
             }
         }
     }
@@ -342,14 +324,13 @@ private fun StaticRadarIcon(accent: Color) {
 
 @Composable
 private fun DeviceCard(
-    device: FoundDevice,
-    nowProvider: () -> Long,
-    onClick: () -> Unit,
-    onForget: () -> Unit,
+    device: DiscoverDeviceItem,
+    onConnect: (String) -> Unit,
+    onForget: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        onClick = onClick,
+        onClick = { onConnect(device.key) },
         modifier = modifier,
         shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -370,47 +351,44 @@ private fun DeviceCard(
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(device.name, style = MaterialTheme.typography.titleMedium)
-                val origin = if (device.isManual) "saved, added by IP" else device.firmware
-                val endpoint = if (device.port != DEFAULT_HTTP_PORT) "${device.host}:${device.port}" else device.host
-                val detail = when {
-                    endpoint.isEmpty() -> origin
-                    origin.isEmpty() -> endpoint
-                    else -> "$endpoint · $origin"
-                }
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = device.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            val lastSeenMs = device.lastSeenMs
-            if (lastSeenMs == null) {
+            if (device.isManual) {
                 TextButton(
-                    onClick = onForget,
+                    onClick = { onForget(device.key) },
                     modifier = Modifier.semantics { contentDescription = "Forget ${device.name}" },
                 ) {
-                    Text("Forget")
+                    Text("Forget", modifier = Modifier.clearAndSetSemantics {})
                 }
+            } else if (device.isFading) {
+                StatusPill("Signal fading", Tone.Warn)
             } else {
-                FreshnessBadge(lastSeenMs = lastSeenMs, nowProvider = nowProvider)
+                StatusPill("Live", Tone.Good)
             }
         }
     }
 }
 
 @Composable
-private fun FreshnessBadge(lastSeenMs: Long, nowProvider: () -> Long) {
-    val isFading by remember(lastSeenMs, nowProvider) {
-        derivedStateOf { nowProvider() - lastSeenMs >= SIGNAL_FADING_MS }
-    }
-    if (isFading) {
-        StatusPill("Signal fading", Tone.Warn)
-    } else {
-        StatusPill("Live", Tone.Good)
-    }
-}
-
-@Composable
-private fun ManualAddCard(onAdd: (String) -> Boolean, modifier: Modifier = Modifier) {
+private fun ManualAddCard(
+    onAdd: (host: String, port: Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     var text by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf(false) }
-    val submit = { error = !onAdd(text) }
+    val submit = {
+        val parsed = parseManualAddress(text)
+        if (parsed == null) {
+            error = true
+        } else {
+            error = false
+            onAdd(parsed.first, parsed.second)
+        }
+    }
     SectionCard(modifier) {
         Text("Add by IP", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
         Text(
@@ -461,33 +439,29 @@ private fun DiscoverContentDarkPreview() {
 
 @Composable
 private fun DiscoverPreviewBody(darkTheme: Boolean) {
-    val previewNow = 10_000L
     val uiState = remember {
         DiscoverUiState(
             devices = listOf(
-                FoundDevice(
+                DiscoverDeviceItem(
                     key = "a1b2c30de5f6",
                     name = "camx-studio",
-                    host = "192.168.1.40",
-                    port = DEFAULT_HTTP_PORT,
-                    firmware = "camx-mini-1.3.0",
-                    lastSeenMs = 9_500L,
+                    detail = "192.168.1.40 · camx-mini-1.3.0",
+                    isManual = false,
+                    isFading = false,
                 ),
-                FoundDevice(
+                DiscoverDeviceItem(
                     key = "b2c3d41ef607",
                     name = "camx-b-cam",
-                    host = "192.168.1.41",
-                    port = DEFAULT_HTTP_PORT,
-                    firmware = "camx-mini-1.3.0",
-                    lastSeenMs = 6_000L,
+                    detail = "192.168.1.41 · camx-mini-1.3.0",
+                    isManual = false,
+                    isFading = true,
                 ),
-                FoundDevice(
+                DiscoverDeviceItem(
                     key = "ip:192.168.1.50:8080",
                     name = "192.168.1.50",
-                    host = "192.168.1.50",
-                    port = 8080,
-                    firmware = "",
-                    lastSeenMs = null,
+                    detail = "192.168.1.50:8080 · saved, added by IP",
+                    isManual = true,
+                    isFading = false,
                 ),
             ),
         )
@@ -495,11 +469,8 @@ private fun DiscoverPreviewBody(darkTheme: Boolean) {
     CamxTheme(darkTheme = darkTheme) {
         DiscoverContent(
             uiState = uiState,
-            nowProvider = { previewNow },
             snackbarHostState = remember { SnackbarHostState() },
-            onConnect = {},
-            onForget = {},
-            onAddManual = { true },
+            onAction = {},
         )
     }
 }

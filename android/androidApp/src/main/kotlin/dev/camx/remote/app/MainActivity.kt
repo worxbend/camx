@@ -13,6 +13,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
@@ -20,6 +21,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import dev.camx.remote.app.ui.CamxTheme
+import dev.camx.remote.app.ui.DiscoverAction
 import dev.camx.remote.app.ui.DiscoverScreen
 import dev.camx.remote.app.ui.RemoteRouteState
 import dev.camx.remote.app.ui.RemoteScreen
@@ -32,7 +34,7 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val viewModel: CamxViewModel by viewModels {
-        CamxViewModel.factory(applicationContext)
+        camxViewModelFactory(applicationContext)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,14 +112,19 @@ private fun DiscoverRoute(
     val discoverUiState by viewModel.discoverUiState.collectAsStateWithLifecycle()
     DiscoverScreen(
         uiState = discoverUiState,
-        isActive = isActive,
-        now = viewModel::now,
         snackbarHostState = snackbarHostState.takeIf { isActive },
-        onStartDiscovery = viewModel::startDiscovery,
-        onStopDiscovery = viewModel::stopDiscovery,
-        onConnect = viewModel::connect,
-        onForget = viewModel::forget,
-        onAddManual = viewModel::addManual,
+        onAction = { action ->
+            when (action) {
+                DiscoverAction.StartDiscovery,
+                DiscoverAction.StopDiscovery,
+                -> viewModel.onDiscoverAction(action)
+                is DiscoverAction.Connect,
+                is DiscoverAction.Forget,
+                is DiscoverAction.AddManual,
+                -> if (isActive) viewModel.onDiscoverAction(action)
+            }
+        },
+        isActive = isActive,
     )
 }
 
@@ -131,20 +138,18 @@ private fun RemoteRoute(
     val liveRouteState by viewModel.remoteRouteState.collectAsStateWithLifecycle()
     val retainedState = remember(targetDevice.key) { RouteStateHolder() }
     val matchingState = liveRouteState?.takeIf { it.device.key == targetDevice.key }
-    if (matchingState != null) {
-        retainedState.value = matchingState
+    SideEffect {
+        if (matchingState != null) {
+            retainedState.value = matchingState
+        }
     }
     val routeState = matchingState ?: retainedState.value ?: return
 
     RemoteScreen(
         routeState = routeState,
         snackbarHostState = snackbarHostState.takeIf { isActive },
-        onDisconnect = viewModel::disconnect,
-        onRequestToken = { viewModel.requestToken(targetDevice) },
-        onSend = viewModel::send,
-        onStop = viewModel::stop,
-        onJog = viewModel::jog,
-        onNudge = viewModel::nudge,
+        onAction = { action -> if (isActive) viewModel.onRemoteAction(action) },
+        isActive = isActive,
     )
 }
 

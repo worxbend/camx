@@ -10,6 +10,7 @@ import dev.camx.remote.protocol.MAX_SEQ
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -86,7 +87,11 @@ class CamxSession(
     private val _state = MutableStateFlow(SessionState())
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
-    private val _notices = Channel<Notice>(Channel.BUFFERED)
+    // Explicit capacity: Channel.BUFFERED with non-SUSPEND overflow shrinks to capacity 1 in kotlinx.coroutines.
+    private val _notices = Channel<Notice>(
+        capacity = NOTICE_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     /** One-shot user notices that do not replay across configuration changes. */
     val notices: Flow<Notice> = _notices.receiveAsFlow()
 
@@ -108,6 +113,7 @@ class CamxSession(
     private var mutationRevision = 0
     private var armUnconfirmed = false
     private var stopPending = false
+    private var lastOfflineMessage = MSG_OFFLINE
     private var pendingOp: String? = null
     private var notice: Notice? = null
     private var noticeCount = 0L
@@ -121,6 +127,7 @@ class CamxSession(
         owned = false
         armUnconfirmed = false
         stopPending = false
+        lastOfflineMessage = MSG_OFFLINE
         needsRefresh = true
         lastSentSeq = null
         pendingOp = null
@@ -180,7 +187,7 @@ class CamxSession(
             if (closed || genAtCall != stopGeneration || link == Link.Unauthorized) return@withLock false
             if (known == null || needsRefresh) {
                 if (wasOffline) {
-                    notify(MSG_OFFLINE)
+                    notify(lastOfflineMessage)
                     publish()
                 }
                 return@withLock false
@@ -197,14 +204,15 @@ class CamxSession(
     }
 
     private fun beginStop(): StopToken {
+        val wasHazardous = needsEmergencyStop()
         stopGeneration++
         armUnconfirmed = false
-        stopPending = true
+        stopPending = wasHazardous
         lastSentSeq = null
         jogTracker.clearOnStop()
         owned = false
         publish()
-        return StopToken(stopGeneration, mutationRevision)
+        return StopToken(stopGeneration, mutationRevision, wasHazardous)
     }
 
     private suspend fun dispatchStop(token: StopToken) {
@@ -217,9 +225,6 @@ class CamxSession(
             }
             throw e
         }
-        if (token.generation == stopGeneration) {
-            stopPending = false
-        }
         if (token.generation != stopGeneration || token.revision != mutationRevision) {
             needsRefresh = true
             publish()
@@ -229,6 +234,7 @@ class CamxSession(
             is Reply.State -> adopt(reply.state, Command.Stop, token.generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
             Reply.Timeout, is Reply.Failed -> {
+                stopPending = token.wasHazardous
                 needsRefresh = true
                 notify(MSG_STOP_UNCONFIRMED)
             }
@@ -278,14 +284,18 @@ class CamxSession(
         when (reply) {
             is Reply.State -> adopt(reply.state, command = null, generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
-            Reply.Timeout, is Reply.Failed -> {
-                if (link != Link.Offline) notify(MSG_OFFLINE)
-                link = Link.Offline
-                needsRefresh = true
-                jogTracker.dropJog()
-            }
+            Reply.Timeout -> markOffline(MSG_OFFLINE)
+            is Reply.Failed -> markOffline(msgRefreshFailed(reply.kind))
         }
         publish()
+    }
+
+    private fun markOffline(message: String) {
+        lastOfflineMessage = message
+        if (link != Link.Offline) notify(message)
+        link = Link.Offline
+        needsRefresh = true
+        jogTracker.dropJog()
     }
 
     private suspend fun mutate(command: Command): Boolean {
@@ -410,7 +420,10 @@ class CamxSession(
             command == null && next.seq != previous?.seq && next.seq != lastSentSeq -> false // foreign controller
             else -> true
         }
-        armUnconfirmed = false
+        if (!next.armed || next.stopped) {
+            stopPending = false
+        }
+        armUnconfirmed = shouldRetainUnconfirmedArm(previous, next, command)
         lastSentSeq = null
         if (next.epoch != seqExhaustedEpoch || next.seq < MAX_SEQ) {
             seqExhaustedEpoch = null
@@ -422,10 +435,22 @@ class CamxSession(
         lastReadAt = now()
     }
 
+    private fun shouldRetainUnconfirmedArm(
+        previous: DeviceState?,
+        next: DeviceState,
+        command: Command?,
+    ): Boolean {
+        if (!armUnconfirmed || command != null || !next.armed || next.stopped) return false
+        if (previous == null || previous.epoch != next.epoch) return false
+        val expectedSeq = lastSentSeq ?: previous.seq
+        return next.seq == expectedSeq
+    }
+
     private fun unauthorized() {
         link = Link.Unauthorized
         owned = false
         armUnconfirmed = false
+        stopPending = false
         jogTracker.dropJog()
         notify(MSG_UNAUTHORIZED)
     }
@@ -440,9 +465,10 @@ class CamxSession(
         _state.value = SessionState(link, known, owned, jogTracker.isActive, pendingOp, notice)
     }
 
-    private data class StopToken(val generation: Int, val revision: Int)
+    private data class StopToken(val generation: Int, val revision: Int, val wasHazardous: Boolean)
 
     private companion object {
         const val NEVER = Long.MIN_VALUE / 4
+        const val NOTICE_BUFFER_CAPACITY = 64
     }
 }

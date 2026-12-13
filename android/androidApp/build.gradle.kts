@@ -47,7 +47,7 @@ private fun loadReleaseSigning(): ReleaseSigning? {
         val signingFile = if (candidate.isAbsolute) {
             candidate
         } else {
-            rootProject.layout.projectDirectory.asFile.resolve(candidate)
+            layout.settingsDirectory.asFile.resolve(candidate)
         }
         val propertiesText = providers.fileContents(layout.file(providers.provider { signingFile })).asText.orNull
             ?: throw GradleException("CAMX_SIGNING points to a missing or unreadable file: ${signingFile.path}")

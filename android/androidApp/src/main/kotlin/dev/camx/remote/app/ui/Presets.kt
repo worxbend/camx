@@ -15,10 +15,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -56,6 +58,12 @@ fun PresetGrid(
     }
 }
 
+private data class PresetTileCopy(
+    val title: String,
+    val detail: String,
+    val spokenDescription: String,
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PresetTile(
@@ -68,18 +76,33 @@ private fun PresetTile(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val title = preset.name.ifEmpty { if (preset.valid) "Preset ${slot + 1}" else "Empty" }
-    val detail = if (preset.valid) "${formatDegrees(preset.pan, 0)} ${formatDegrees(preset.tilt, 0)}" else " "
+    val copy = remember(slot, preset) {
+        val title = preset.name.ifEmpty { if (preset.valid) "Preset ${slot + 1}" else "Empty" }
+        val detail = if (preset.valid) {
+            "${formatDegrees(preset.pan, 0)} ${formatDegrees(preset.tilt, 0)}"
+        } else {
+            " "
+        }
+        val spokenDescription = if (preset.valid) {
+            val namePart = if (preset.name.isNotEmpty()) ", ${preset.name}" else ""
+            "Preset ${slot + 1}$namePart, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
+        } else {
+            "Preset ${slot + 1}, empty"
+        }
+        PresetTileCopy(title = title, detail = detail, spokenDescription = spokenDescription)
+    }
     val containerColor = if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh
     val titleColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurface
     val metaColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurfaceVariant
     val canTapRecall = preset.valid && canRecall
+    val canTapEditValid = preset.valid && !canRecall && canEdit
     val canTapSave = !preset.valid && canEdit
     val interactive = canTapRecall || canEdit
 
     Column(
         modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 76.dp)
+            .alpha(if (interactive) 1f else DISABLED_ALPHA)
             .clip(MaterialTheme.shapes.large)
             .background(containerColor)
             .combinedClickable(
@@ -87,6 +110,7 @@ private fun PresetTile(
                 role = Role.Button,
                 onClickLabel = when {
                     canTapRecall -> "Move to preset"
+                    canTapEditValid -> "Save or clear preset"
                     canTapSave -> "Save preset"
                     else -> null
                 },
@@ -94,7 +118,7 @@ private fun PresetTile(
                 onClick = {
                     when {
                         canTapRecall -> onRecall(slot)
-                        canTapSave -> onEdit(slot)
+                        canTapEditValid || canTapSave -> onEdit(slot)
                     }
                 },
                 onLongClick = if (canEdit) {
@@ -104,11 +128,9 @@ private fun PresetTile(
                 },
             )
             .clearAndSetSemantics {
-                contentDescription = if (preset.valid) {
-                    val namePart = if (preset.name.isNotEmpty()) ", ${preset.name}" else ""
-                    "Preset ${slot + 1}$namePart, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
-                } else {
-                    "Preset ${slot + 1}, empty"
+                contentDescription = copy.spokenDescription
+                if (canTapEditValid) {
+                    stateDescription = "Recall unavailable; tap or hold to save or clear"
                 }
             }
             .padding(10.dp),
@@ -117,14 +139,14 @@ private fun PresetTile(
         Text("${slot + 1}", style = MaterialTheme.typography.labelLarge, color = metaColor)
         Column {
             Text(
-                text = title,
+                text = copy.title,
                 style = MaterialTheme.typography.labelMedium,
                 color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = detail,
+                text = copy.detail,
                 style = NumericLabelSmallStyle,
                 color = metaColor,
                 maxLines = 1,

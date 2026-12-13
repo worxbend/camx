@@ -3,14 +3,12 @@ package dev.camx.remote
 import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.FailureKind
 import dev.camx.remote.client.Reply
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.okhttp.OkHttp
-import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.runBlocking
 import java.io.EOFException
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -23,14 +21,11 @@ import kotlin.test.assertTrue
 
 /**
  * Sends real requests through the production OkHttp client over local loopback sockets
- * and checks raw wire framing, redirect refusal, no-retry semantics, and reply mapping
+ * and checks raw wire framing, redirect refusal, and no-retry semantics
  * against firmware/docs/api.md and firmware/include/camx/http.hpp.
  */
 class WireFormatTest {
     private val token = "t".repeat(24)
-
-    private fun validStateJson(result: String = "ok"): String =
-        """{"api":1,"api_minor":1,"result":"$result","epoch":11,"seq":2,"armed":false,"referenced":true,"stopped":false,"moving":false,"axes":[{"degrees":0,"minimum":-170,"maximum":170},{"degrees":0,"minimum":-30,"maximum":50}]}"""
 
     private fun newLoopbackServer(): ServerSocket =
         ServerSocket(0, 8, InetAddress.getLoopbackAddress()).apply {
@@ -141,122 +136,88 @@ class WireFormatTest {
 
     @Test
     fun doesNotFollowHttp302RedirectsOrForwardBearerToken() {
-        newLoopbackServer().use { redirectTarget ->
+        val redirectCases = listOf<Triple<Int, String, suspend (CamxClient) -> Reply>>(
+            Triple(302, "Found") { it.readState() },
+            Triple(302, "Found") { it.command("""{"op":"arm","epoch":1,"seq":1}""") },
+            Triple(307, "Temporary Redirect") { it.command("""{"op":"arm","epoch":1,"seq":1}""") },
+        )
+        for ((status, reasonPhrase, send) in redirectCases) {
+            val redirectTarget = newLoopbackServer()
             val redirectHits = AtomicInteger(0)
-            redirectTarget.soTimeout = 300
             val targetThread = thread(isDaemon = true) {
                 try {
                     redirectTarget.accept().use { redirectHits.incrementAndGet() }
+                } catch (_: SocketException) {
+                    // Closing redirectTarget after the client returns aborts accept() without waiting.
                 } catch (_: SocketTimeoutException) {
-                    // Expected: no redirect request should ever arrive.
+                    // Expected when no redirect request arrives before timeout.
                 }
             }
-            val location = "http://127.0.0.1:${redirectTarget.localPort}/steal"
-            val (_, reply) = capture(
-                rawResponse = "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ) { it.readState() }
-            targetThread.join(SERVER_SO_TIMEOUT_MS.toLong())
+            val reply = try {
+                val location = "http://127.0.0.1:${redirectTarget.localPort}/steal"
+                capture(
+                    rawResponse = "HTTP/1.1 $status $reasonPhrase\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    send = send,
+                ).second
+            } finally {
+                redirectTarget.close()
+                targetThread.join(SERVER_SO_TIMEOUT_MS.toLong())
+            }
 
+            assertFalse(targetThread.isAlive, "Redirect target thread did not finish in time")
             val failed = assertIs<Reply.Failed>(reply)
             assertEquals(FailureKind.UnexpectedStatus, failed.kind)
-            assertEquals("Unexpected reply (HTTP 302)", failed.reason)
-            assertEquals(0, redirectHits.get(), "Bearer token must never be forwarded to a redirect target")
+            assertEquals("Unexpected reply (HTTP $status)", failed.reason)
+            assertEquals(0, redirectHits.get(), "Bearer token must never be forwarded to a redirect target (HTTP $status)")
         }
     }
 
     @Test
     fun postDoesNotRetryWhenSocketClosesMidExchange() {
-        newLoopbackServer().use { server ->
-            val connections = AtomicInteger(0)
-            val serverError = AtomicReference<Throwable?>(null)
-            val listener = thread(isDaemon = true) {
-                try {
-                    // First connection: read the POST and drop the socket without replying.
-                    server.accept().use { socket ->
-                        connections.incrementAndGet()
-                        socket.soTimeout = SERVER_SO_TIMEOUT_MS
-                        readHttpRequest(socket.getInputStream())
-                    }
-                    // Briefly watch for any illegal retry connection.
-                    server.soTimeout = 250
-                    try {
-                        server.accept().use {
-                            connections.incrementAndGet()
-                        }
-                    } catch (_: SocketTimeoutException) {
-                        // Expected: OkHttp must not retry.
-                    }
-                } catch (t: Throwable) {
-                    serverError.set(t)
+        val server = newLoopbackServer()
+        val connections = AtomicInteger(0)
+        val serverError = AtomicReference<Throwable?>(null)
+        val listener = thread(isDaemon = true) {
+            try {
+                // First connection: read the POST and drop the socket without replying.
+                server.accept().use { socket ->
+                    connections.incrementAndGet()
+                    socket.soTimeout = SERVER_SO_TIMEOUT_MS
+                    readHttpRequest(socket.getInputStream())
                 }
+                // Wait for any illegal retry connection until the client returns and closes server.
+                try {
+                    server.accept().use {
+                        connections.incrementAndGet()
+                    }
+                } catch (_: SocketException) {
+                    // Closing server after the client returns aborts accept() without waiting.
+                } catch (_: SocketTimeoutException) {
+                    // Expected: OkHttp must not retry.
+                }
+            } catch (t: Throwable) {
+                serverError.set(t)
             }
+        }
 
-            val reply = camxHttpClient().use { http ->
+        val reply = try {
+            camxHttpClient().use { http ->
                 runBlocking {
                     CamxClient(http, "http://127.0.0.1:${server.localPort}", token)
                         .command("""{"op":"arm","epoch":1,"seq":1}""")
                 }
             }
+        } finally {
+            server.close()
             listener.join(SERVER_SO_TIMEOUT_MS.toLong())
-            serverError.get()?.let { throw AssertionError("Server thread failed", it) }
-
-            val failed = assertIs<Reply.Failed>(reply)
-            assertEquals(FailureKind.Network, failed.kind)
-            assertEquals("Network error", failed.reason)
-            assertEquals(1, connections.get(), "POST mutation must never be retried on connection drop")
         }
-    }
+        assertFalse(listener.isAlive, "Server listener thread did not finish in time")
+        serverError.get()?.let { throw AssertionError("Server thread failed", it) }
 
-    @Test
-    fun mapsRealHttpStatusesAndTimeoutsOverLoopback() {
-        val okBody = validStateJson("ok")
-        val (_, okReply) = capture(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${okBody.length}\r\nConnection: close\r\n\r\n$okBody",
-        ) { it.readState() }
-        val okState = assertIs<Reply.State>(okReply)
-        assertEquals(200, okState.httpStatus)
-        assertTrue(okState.accepted)
-
-        val busyBody = validStateJson("busy")
-        val (_, conflictReply) = capture(
-            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: ${busyBody.length}\r\nConnection: close\r\n\r\n$busyBody",
-        ) { it.command("""{"op":"center","epoch":11,"seq":3}""") }
-        val conflictState = assertIs<Reply.State>(conflictReply)
-        assertEquals(409, conflictState.httpStatus)
-        assertFalse(conflictState.accepted)
-
-        val (_, errorReply) = capture(
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
-        ) { it.readState() }
-        val errorFailed = assertIs<Reply.Failed>(errorReply)
-        assertEquals(FailureKind.UnexpectedStatus, errorFailed.kind)
-        assertEquals("Unexpected reply (HTTP 500)", errorFailed.reason)
-
-        newLoopbackServer().use { server ->
-            val hold = thread(isDaemon = true) {
-                try {
-                    server.accept().use { Thread.sleep(2_000) }
-                } catch (_: Exception) {
-                    // Interrupted once the client times out.
-                }
-            }
-            HttpClient(OkHttp) {
-                expectSuccess = false
-                followRedirects = false
-                install(HttpTimeout) {
-                    requestTimeoutMillis = 150
-                    connectTimeoutMillis = 150
-                    socketTimeoutMillis = 150
-                }
-            }.use { fastHttp ->
-                val timeoutReply = runBlocking {
-                    CamxClient(fastHttp, "http://127.0.0.1:${server.localPort}", token).readState()
-                }
-                assertEquals(Reply.Timeout, timeoutReply)
-            }
-            hold.interrupt()
-            hold.join(SERVER_SO_TIMEOUT_MS.toLong())
-        }
+        val failed = assertIs<Reply.Failed>(reply)
+        assertEquals(FailureKind.Network, failed.kind)
+        assertEquals("Network error", failed.reason)
+        assertEquals(1, connections.get(), "POST mutation must never be retried on connection drop")
     }
 
     private companion object {

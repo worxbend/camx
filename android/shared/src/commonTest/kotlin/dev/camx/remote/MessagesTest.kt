@@ -1,13 +1,17 @@
 package dev.camx.remote
 
+import dev.camx.remote.client.FailureKind
 import dev.camx.remote.protocol.FirmwareCode
+import dev.camx.remote.session.MSG_INVALID_ADDRESS
 import dev.camx.remote.session.MSG_NOT_OWNED
 import dev.camx.remote.session.MSG_OFFLINE
 import dev.camx.remote.session.MSG_SEQ_EXHAUSTED
 import dev.camx.remote.session.MSG_STOP_UNCONFIRMED
 import dev.camx.remote.session.MSG_UNAUTHORIZED
+import dev.camx.remote.session.MSG_UNEXPECTED_REPLY
 import dev.camx.remote.session.friendlyResult
 import dev.camx.remote.session.msgCommandFailed
+import dev.camx.remote.session.msgRefreshFailed
 import dev.camx.remote.session.msgTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,6 +60,29 @@ class MessagesTest {
     }
 
     @Test
+    fun refreshFailedMapsEveryFailureKind() {
+        assertEquals(
+            "Unexpected reply from camera. Check the address and firmware version.",
+            MSG_UNEXPECTED_REPLY,
+        )
+        assertEquals(
+            "Invalid camera address. Check the host and port.",
+            MSG_INVALID_ADDRESS,
+        )
+        val expectations = listOf(
+            FailureKind.InvalidPayload to MSG_UNEXPECTED_REPLY,
+            FailureKind.UnexpectedStatus to MSG_UNEXPECTED_REPLY,
+            FailureKind.InvalidRequest to MSG_INVALID_ADDRESS,
+            FailureKind.Network to MSG_OFFLINE,
+            FailureKind.Unknown to MSG_OFFLINE,
+        )
+        assertEquals(FailureKind.entries.size, expectations.size)
+        for ((kind, expected) in expectations) {
+            assertEquals(expected, msgRefreshFailed(kind), "mismatch for $kind")
+        }
+    }
+
+    @Test
     fun constantMessagesAreNonBlankAndDistinct() {
         val messages = listOf(
             MSG_UNAUTHORIZED,
@@ -63,6 +90,8 @@ class MessagesTest {
             MSG_NOT_OWNED,
             MSG_STOP_UNCONFIRMED,
             MSG_SEQ_EXHAUSTED,
+            MSG_UNEXPECTED_REPLY,
+            MSG_INVALID_ADDRESS,
         )
         assertTrue(messages.all { it.isNotBlank() })
         assertEquals(messages.size, messages.toSet().size)

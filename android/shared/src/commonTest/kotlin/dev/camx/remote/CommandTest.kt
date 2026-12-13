@@ -238,6 +238,7 @@ class CommandTest {
         assertTrue(timingFaultState.isTimingFault)
         assertFalse(timingFaultState.supportsV11)
 
+        assertFailsWith<IllegalArgumentException> { timingFaultState.copy(apiMinor = -1) }
         assertFailsWith<IllegalArgumentException> { timingFaultState.copy(axes = emptyList()) }
         assertFailsWith<IllegalArgumentException> { timingFaultState.copy(axes = validAxes.take(1)) }
         assertFailsWith<IllegalArgumentException> { timingFaultState.copy(axes = validAxes + validAxes[0]) }
@@ -255,6 +256,9 @@ class CommandTest {
         assertFailsWith<IllegalArgumentException> { Axis(0.0, target = Double.POSITIVE_INFINITY, minimum = -10.0, maximum = 10.0) }
         assertFailsWith<IllegalArgumentException> { Axis(0.0, minimum = 10.0, maximum = 10.0) }
         assertFailsWith<IllegalArgumentException> { Axis(0.0, minimum = 10.0, maximum = -10.0) }
+        assertFailsWith<IllegalArgumentException> { Axis(0.0, minimum = -Double.MAX_VALUE, maximum = Double.MAX_VALUE) }
+        assertFailsWith<IllegalArgumentException> { Axis(0.0, minimum = -1e308, maximum = 1e308) }
+        assertEquals(2e307, Axis(0.0, minimum = -1e307, maximum = 1e307).let { it.maximum - it.minimum })
         assertFailsWith<IllegalArgumentException> { Axis(0.0, minimum = -10.0, maximum = 10.0, speed = -1.0) }
         assertFailsWith<IllegalArgumentException> { MotionScales(speed = 0.0) }
         assertFailsWith<IllegalArgumentException> { MotionScales(accel = -0.5) }
@@ -293,9 +297,11 @@ class CommandTest {
         assertNotNull(parseDeviceState(validJson))
         assertNull(parseDeviceState(validJson.replace("\"api\":1", "\"api\":0")))
         assertNull(parseDeviceState(validJson.replace("\"api\":1", "\"api\":2")))
+        assertNull(parseDeviceState(validJson.replace("\"api\":1", "\"api\":1,\"api_minor\":-1")))
         assertNull(parseDeviceState(validJson.replace("\"epoch\":1", "\"epoch\":-1")))
         assertNull(parseDeviceState(validJson.replace("\"minimum\":-170,\"maximum\":170", "\"minimum\":170,\"maximum\":170")))
         assertNull(parseDeviceState(validJson.replace("\"minimum\":-170,\"maximum\":170", "\"minimum\":170,\"maximum\":-170")))
+        assertNull(parseDeviceState(validJson.replace("\"minimum\":-170,\"maximum\":170", "\"minimum\":-1e308,\"maximum\":1e308")))
         assertNull(parseDeviceState(validJson.replace(",{\"degrees\":0,\"minimum\":-30,\"maximum\":50}", "")))
         assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"eta\":-1.0")))
         assertNull(parseDeviceState(validJson.replace("\"moving\":false", "\"moving\":false,\"motion\":{\"speed\":0}")))

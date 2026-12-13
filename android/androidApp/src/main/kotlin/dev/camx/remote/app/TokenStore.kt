@@ -14,8 +14,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.security.GeneralSecurityException
-import java.security.ProviderException
 
 private val Context.tokens by preferencesDataStore(
     name = "camx_tokens",
@@ -60,12 +58,10 @@ internal class TokenStore internal constructor(
     override suspend fun put(deviceKey: String, token: String) {
         require(isValidApiToken(token)) { "Invalid API token" }
         val encrypted = withContext(ioDispatcher) {
-            try {
+            catchingKeyStoreError(
+                onError = { error -> throw IOException("Unable to encrypt API token", error) },
+            ) {
                 cipher.encrypt(token)
-            } catch (e: GeneralSecurityException) {
-                throw IOException("Unable to encrypt API token", e)
-            } catch (e: ProviderException) {
-                throw IOException("Unable to encrypt API token", e)
             }
         }
         store.edit { prefs ->
@@ -85,18 +81,20 @@ internal class TokenStore internal constructor(
         token: String,
     ) {
         try {
-            val encrypted = cipher.encrypt(token)
-            store.edit { prefs ->
-                if (prefs[prefKey] == expectedStored) {
-                    prefs[prefKey] = encrypted
+            catchingKeyStoreError(
+                onError = {
+                    // KeyStore/KeyMint unavailable; keep read non-fatal and retry migration next read.
+                },
+            ) {
+                val encrypted = cipher.encrypt(token)
+                store.edit { prefs ->
+                    if (prefs[prefKey] == expectedStored) {
+                        prefs[prefKey] = encrypted
+                    }
                 }
             }
         } catch (_: IOException) {
             // Best-effort migration: return the valid legacy token and retry on the next read.
-        } catch (_: GeneralSecurityException) {
-            // KeyStore temporarily unavailable; keep read non-fatal.
-        } catch (_: ProviderException) {
-            // KeyMint/TEE provider failure; keep read non-fatal.
         }
     }
 

@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -70,7 +71,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.camx.remote.client.REQUEST_TIMEOUT_MS
-import dev.camx.remote.protocol.Command
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.PRESET_SLOTS
 import dev.camx.remote.protocol.Preset
@@ -85,6 +85,7 @@ private val TALL_WIDE_MIN_HEIGHT = 580.dp
 private val MAX_JOG_PAD_SIZE = 340.dp
 private val PROGRESS_BAR_HEIGHT = 2.dp
 private val TightPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+private const val LARGE_FONT_SCALE_THRESHOLD = 1.3f
 
 private val SPEED_RANGE = SPEED_SCALE_MIN.toFloat()..SPEED_SCALE_MAX.toFloat()
 private val SPEED_STEPS_PER_UNIT = (1.0 / SPEED_SCALE_STEP).roundToInt()
@@ -101,14 +102,25 @@ internal sealed interface RemoteAction {
     data object Arm : RemoteAction
     data object Disarm : RemoteAction
     data object OpenReference : RemoteAction
+    data class SetReference(val pan: Double, val tilt: Double) : RemoteAction
     data object Center : RemoteAction
     data class SetSpeed(val speed: Double) : RemoteAction
     data class RecallPreset(val slot: Int) : RemoteAction
     data class EditPreset(val slot: Int) : RemoteAction
+    data class SavePreset(val slot: Int, val name: String) : RemoteAction
+    data class ClearPreset(val slot: Int) : RemoteAction
     data object Stop : RemoteAction
     data class Jog(val vector: JogVector) : RemoteAction
     data class Nudge(val vector: JogVector) : RemoteAction
 }
+
+internal sealed interface SpeedOverride {
+    data object None : SpeedOverride
+    data class Dragging(val value: Float) : SpeedOverride
+    data class Pending(val scale: Double, val requestId: Long) : SpeedOverride
+}
+
+private class RequestIdCounter(var next: Long = 1L)
 
 internal sealed interface RemoteDialog {
     data object Reference : RemoteDialog
@@ -136,42 +148,35 @@ internal val RemoteDialogSaver = listSaver<RemoteDialog?, Any>(
 
 /** Stateful route connecting [RemoteRouteState] and modal dialogs to the stateless [RemoteContent]. */
 @Composable
-fun RemoteScreen(
+internal fun RemoteScreen(
     routeState: RemoteRouteState,
     snackbarHostState: SnackbarHostState?,
-    onDisconnect: () -> Unit,
-    onRequestToken: () -> Unit,
-    onSend: (Command) -> Unit,
-    onStop: () -> Unit,
-    onJog: (JogVector) -> Unit,
-    onNudge: (JogVector) -> Unit,
+    onAction: (RemoteAction) -> Unit,
+    isActive: Boolean = true,
 ) {
     val uiModel = routeState.uiModel
     var activeDialog by rememberSaveable(routeState.device.key, stateSaver = RemoteDialogSaver) {
         mutableStateOf<RemoteDialog?>(null)
     }
 
+    LaunchedEffect(isActive) {
+        if (!isActive) activeDialog = null
+    }
+
     RemoteContent(
         uiModel = uiModel,
         snackbarHostState = snackbarHostState,
         onAction = { action ->
+            if (!isActive) return@RemoteContent
             when (action) {
-                RemoteAction.Disconnect -> onDisconnect()
-                RemoteAction.RequestToken -> onRequestToken()
-                RemoteAction.Arm -> onSend(Command.Arm)
-                RemoteAction.Disarm -> onSend(Command.Disarm)
                 RemoteAction.OpenReference -> activeDialog = RemoteDialog.Reference
-                RemoteAction.Center -> onSend(Command.Center)
-                is RemoteAction.SetSpeed -> onSend(Command.Motion(action.speed))
-                is RemoteAction.RecallPreset -> onSend(Command.PresetMove(action.slot))
                 is RemoteAction.EditPreset -> activeDialog = RemoteDialog.Preset(action.slot)
-                RemoteAction.Stop -> onStop()
-                is RemoteAction.Jog -> onJog(action.vector)
-                is RemoteAction.Nudge -> onNudge(action.vector)
+                else -> onAction(action)
             }
         },
     )
 
+    if (!isActive) return
     when (val dialog = activeDialog) {
         null -> Unit
         RemoteDialog.Reference -> routeState.referenceDialog?.let { reference ->
@@ -179,10 +184,11 @@ fun RemoteScreen(
                 panAxis = reference.panAxis,
                 tiltAxis = reference.tiltAxis,
                 lastPose = reference.lastPose,
+                canReference = uiModel.controls.canReference,
                 onDismiss = { activeDialog = null },
                 onConfirm = { pan, tilt ->
                     activeDialog = null
-                    onSend(Command.Reference(pan, tilt))
+                    onAction(RemoteAction.SetReference(pan, tilt))
                 },
             )
         }
@@ -191,16 +197,14 @@ fun RemoteScreen(
             PresetDialog(
                 slot = dialog.slot,
                 preset = preset,
-                canSave = uiModel.canSavePreset,
-                supportsV11 = uiModel.supportsV11,
-                canClear = uiModel.presets.canEditPreset,
+                availability = uiModel.presetEditAvailability,
                 onSave = { name ->
                     activeDialog = null
-                    onSend(Command.PresetSave(dialog.slot, name))
+                    onAction(RemoteAction.SavePreset(dialog.slot, name))
                 },
                 onClear = {
                     activeDialog = null
-                    onSend(Command.PresetClear(dialog.slot))
+                    onAction(RemoteAction.ClearPreset(dialog.slot))
                 },
                 onDismiss = { activeDialog = null },
             )
@@ -422,11 +426,16 @@ private fun UnauthorizedCard(
     onRequestToken: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    SectionCard(
-        modifier = modifier.semantics { liveRegion = LiveRegionMode.Assertive },
-    ) {
-        Text("Wrong API token", style = MaterialTheme.typography.titleMedium)
-        Text("The camera refused the stored token.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    SectionCard(modifier = modifier) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.semantics(mergeDescendants = true) {
+                liveRegion = LiveRegionMode.Assertive
+            },
+        ) {
+            Text("Wrong API token", style = MaterialTheme.typography.titleMedium)
+            Text("The camera refused the stored token.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         GradientButton("Enter token", onClick = onRequestToken, modifier = Modifier.fillMaxWidth())
     }
 }
@@ -445,7 +454,7 @@ private fun StatusRow(
     ) {
         for (badge in state.badges) {
             val pillModifier = if (badge.tone == Tone.Bad) {
-                Modifier.semantics { liveRegion = LiveRegionMode.Assertive }
+                Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Assertive }
             } else {
                 Modifier
             }
@@ -454,13 +463,18 @@ private fun StatusRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReadoutCard(
     state: ReadoutState,
     modifier: Modifier = Modifier,
 ) {
     SectionCard(modifier) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             AngleDial(
                 label = "Pan",
                 degrees = state.panDegrees,
@@ -485,53 +499,26 @@ private fun ReadoutCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ControlsCard(
     state: ControlsState,
     onAction: (RemoteAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val useWrappingRow = LocalDensity.current.fontScale >= LARGE_FONT_SCALE_THRESHOLD
     SectionCard(modifier) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (state.armed) {
-                FilledTonalButton(
-                    onClick = { onAction(RemoteAction.Disarm) },
-                    enabled = state.canDisarm,
-                    contentPadding = TightPadding,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 52.dp),
-                ) {
-                    Text("Disarm", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                }
-            } else {
-                GradientButton(
-                    text = "Arm",
-                    onClick = { onAction(RemoteAction.Arm) },
-                    enabled = state.canArm,
-                    contentPadding = TightPadding,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            OutlinedButton(
-                onClick = { onAction(RemoteAction.OpenReference) },
-                enabled = state.canReference,
-                contentPadding = TightPadding,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 52.dp),
+        if (useWrappingRow) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Reference", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                PrimaryControlButtons(state = state, onAction = onAction)
             }
-            OutlinedButton(
-                onClick = { onAction(RemoteAction.Center) },
-                enabled = state.canCenter,
-                contentPadding = TightPadding,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 52.dp),
-            ) {
-                Text("Center", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PrimaryControlButtons(state = state, onAction = onAction, modifier = Modifier.weight(1f))
             }
         }
         if (state.supportsV11) {
@@ -544,28 +531,70 @@ private fun ControlsCard(
 }
 
 @Composable
+private fun PrimaryControlButtons(
+    state: ControlsState,
+    onAction: (RemoteAction) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (state.armed) {
+        FilledTonalButton(
+            onClick = { onAction(RemoteAction.Disarm) },
+            enabled = state.canDisarm,
+            contentPadding = TightPadding,
+            modifier = modifier.heightIn(min = 52.dp),
+        ) {
+            Text("Disarm", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        }
+    } else {
+        GradientButton(
+            text = "Arm",
+            onClick = { onAction(RemoteAction.Arm) },
+            enabled = state.canArm,
+            contentPadding = TightPadding,
+            modifier = modifier,
+        )
+    }
+    OutlinedButton(
+        onClick = { onAction(RemoteAction.OpenReference) },
+        enabled = state.canReference,
+        contentPadding = TightPadding,
+        modifier = modifier.heightIn(min = 52.dp),
+    ) {
+        Text("Reference", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+    }
+    OutlinedButton(
+        onClick = { onAction(RemoteAction.Center) },
+        enabled = state.canCenter,
+        contentPadding = TightPadding,
+        modifier = modifier.heightIn(min = 52.dp),
+    ) {
+        Text("Center", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun SpeedSlider(
     state: SpeedControlState,
     onSpeedChange: (Double) -> Unit,
 ) {
     val enabled = state.canAdjustSpeed
+    val requestCounter = remember { RequestIdCounter() }
     // Keying resets any in-flight drag or optimistic target when the link drops or device state updates.
-    var dragValue by remember(enabled) { mutableStateOf<Float?>(null) }
-    var pendingValue by remember(enabled, state.speedScale) { mutableStateOf<Double?>(null) }
+    var override by remember(enabled, state.speedScale) { mutableStateOf<SpeedOverride>(SpeedOverride.None) }
 
-    LaunchedEffect(pendingValue) {
-        if (pendingValue != null) {
+    val activePending = override as? SpeedOverride.Pending
+    if (activePending != null) {
+        LaunchedEffect(activePending) {
             delay(REQUEST_TIMEOUT_MS)
-            pendingValue = null
+            if (override == activePending) {
+                override = SpeedOverride.None
+            }
         }
     }
 
-    val activeValue = dragValue
-        ?: pendingValue?.toFloat()
-        ?: state.speedScale.toFloat().coerceIn(SPEED_RANGE)
-    val isOverridden = dragValue != null || pendingValue != null
-    val activeScale = activeValue.toDouble()
-    val percent = (activeScale.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX) * 100.0).roundToInt()
+    val activeScale = resolveDisplayedSpeedScale(state.speedScale, override)
+    val isOverridden = override != SpeedOverride.None
+    val percent = speedScalePercent(activeScale)
     val percentLabel = if (isOverridden) formatSpeedPercent(activeScale) else state.speedPercentLabel
     val speedSummary = if (isOverridden) {
         formatFullPadSpeedSummary(state.panMaxSpeed, state.tiltMaxSpeed, activeScale)
@@ -590,20 +619,19 @@ private fun SpeedSlider(
             )
         }
         Slider(
-            value = activeValue,
-            onValueChange = { if (enabled) dragValue = it },
+            value = activeScale.toFloat().coerceIn(SPEED_RANGE),
+            onValueChange = { if (enabled) override = SpeedOverride.Dragging(it) },
             onValueChangeFinished = {
-                val committed = dragValue
-                dragValue = null
-                if (enabled && committed != null) {
-                    val snapped = snapSpeedScale(committed)
-                    val currentSnapped = snapSpeedScale(state.speedScale.toFloat())
-                    if (snapped != currentSnapped) {
-                        pendingValue = snapped
-                        onSpeedChange(snapped)
-                    } else {
-                        pendingValue = null
-                    }
+                val nextOverride = commitSpeedOverride(
+                    current = override,
+                    deviceSpeedScale = state.speedScale,
+                    enabled = enabled,
+                    nextRequestId = requestCounter.next,
+                )
+                override = nextOverride
+                if (nextOverride is SpeedOverride.Pending) {
+                    requestCounter.next = nextOverride.requestId + 1L
+                    onSpeedChange(nextOverride.scale)
                 }
             },
             valueRange = SPEED_RANGE,
@@ -674,7 +702,39 @@ private fun StopButton(
             .heightIn(min = 64.dp)
             .semantics { contentDescription = "Emergency stop" },
     ) {
-        Text("STOP", style = MaterialTheme.typography.titleLarge)
+        Text(
+            text = "STOP",
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
+    }
+}
+
+internal fun resolveDisplayedSpeedScale(
+    deviceSpeedScale: Double,
+    override: SpeedOverride,
+): Double {
+    val raw = when (override) {
+        SpeedOverride.None -> deviceSpeedScale
+        is SpeedOverride.Dragging -> override.value.toDouble()
+        is SpeedOverride.Pending -> override.scale
+    }
+    return if (raw.isFinite()) raw.coerceIn(SPEED_SCALE_MIN, SPEED_SCALE_MAX) else SPEED_SCALE_MAX
+}
+
+internal fun commitSpeedOverride(
+    current: SpeedOverride,
+    deviceSpeedScale: Double,
+    enabled: Boolean,
+    nextRequestId: Long,
+): SpeedOverride {
+    if (!enabled || current !is SpeedOverride.Dragging) return SpeedOverride.None
+    val snapped = snapSpeedScale(current.value)
+    val currentSnapped = snapSpeedScale(deviceSpeedScale.toFloat())
+    return if (snapped != currentSnapped) {
+        SpeedOverride.Pending(scale = snapped, requestId = nextRequestId)
+    } else {
+        SpeedOverride.None
     }
 }
 

@@ -32,6 +32,8 @@ const val API_TOKEN_MAX_BYTES = 512
 const val MAX_COMMAND_BYTES = 768
 
 internal const val MAX_RESPONSE_BYTES = 32 * 1024
+private const val MIN_RESPONSE_BUFFER_BYTES = 256
+private const val DEFAULT_RESPONSE_BUFFER_BYTES = 4_096
 private const val MAX_HOSTNAME_LENGTH = 253
 private const val MAX_HOST_LABEL_LENGTH = 63
 
@@ -128,20 +130,38 @@ class CamxClient(
         if (declaredLength != null && declaredLength > MAX_RESPONSE_BYTES) return null
 
         val channel = response.bodyAsChannel()
-        val buffer = ByteArray(MAX_RESPONSE_BYTES + 1)
+        var buffer = ByteArray(initialResponseBufferSize(declaredLength))
         var total = 0
-        while (total < buffer.size) {
+        while (true) {
+            if (total == buffer.size) {
+                if (!channel.awaitContent()) {
+                    channel.closedCause?.let { throw it }
+                    break
+                }
+                if (total == MAX_RESPONSE_BYTES) {
+                    channel.cancel()
+                    return null
+                }
+                buffer = buffer.copyOf((buffer.size * 2).coerceAtMost(MAX_RESPONSE_BYTES + 1))
+            }
             val read = channel.readAvailable(buffer, total, buffer.size - total)
             if (read < 0) break
             total += read
-        }
-        if (total > MAX_RESPONSE_BYTES) {
-            channel.cancel()
-            return null
+            if (total > MAX_RESPONSE_BYTES) {
+                channel.cancel()
+                return null
+            }
         }
         return buffer.decodeToString(startIndex = 0, endIndex = total)
     }
 }
+
+private fun initialResponseBufferSize(declaredLength: Long?): Int =
+    if (declaredLength != null && declaredLength in 0L..MAX_RESPONSE_BYTES.toLong()) {
+        declaredLength.toInt().coerceAtLeast(MIN_RESPONSE_BUFFER_BYTES)
+    } else {
+        DEFAULT_RESPONSE_BUFFER_BYTES
+    }
 
 private fun isValidCommandBody(body: String): Boolean =
     body.isNotEmpty() &&

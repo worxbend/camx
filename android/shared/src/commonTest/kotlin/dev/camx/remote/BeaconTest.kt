@@ -6,6 +6,7 @@ import dev.camx.remote.protocol.VALID_PORT_RANGE
 import dev.camx.remote.protocol.parseBeacon
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
@@ -163,5 +164,54 @@ class BeaconTest {
         assertNull(parse(valid.replace("\"camx-mini\"", "\"\\t\"")))
         assertNull(parse(valid.replace("\"camx-mini\"", "\"\\n\"")))
         assertNull(parse(valid.replace("\"camx-mini\"", "\"${" ".repeat(65)}\"")))
+    }
+
+    @Test
+    fun enforcesBeaconConstructorInvariants() {
+        val base = Beacon(
+            id = "a1b2c3d4e5f6",
+            name = "n".repeat(64),
+            model = "m".repeat(64),
+            firmware = "",
+            host = "fe80::1",
+            httpPort = 1,
+        )
+        assertEquals(64, base.name.length)
+        assertEquals(65535, base.copy(httpPort = 65535, host = "192.168.1.40", firmware = "f".repeat(64)).httpPort)
+
+        assertFailsWith<IllegalArgumentException> { base.copy(id = "") }
+        assertFailsWith<IllegalArgumentException> { base.copy(id = "A1B2C3D4E5F6") }
+        assertFailsWith<IllegalArgumentException> { base.copy(id = "a1b2c3") }
+        assertFailsWith<IllegalArgumentException> { base.copy(id = "a1b2c3d4e5f60") }
+        assertFailsWith<IllegalArgumentException> { base.copy(id = "g1b2c3d4e5f6") }
+
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "") }
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "   ") }
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "n".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "cam\n1") }
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "cam\u202e1") }
+        assertFailsWith<IllegalArgumentException> { base.copy(name = "caf\u00e9") }
+
+        assertFailsWith<IllegalArgumentException> { base.copy(model = "") }
+        assertFailsWith<IllegalArgumentException> { base.copy(model = "  ") }
+        assertFailsWith<IllegalArgumentException> { base.copy(model = "m".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { base.copy(model = "CAMX\u007f") }
+
+        assertFailsWith<IllegalArgumentException> { base.copy(firmware = "f".repeat(65)) }
+        assertFailsWith<IllegalArgumentException> { base.copy(firmware = "fw\t1.0") }
+        assertFailsWith<IllegalArgumentException> { base.copy(firmware = "fw\u00e9") }
+
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "camx.local") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "192.168.1.256") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "01.0.0.1") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "[fe80::1]") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "fe80::1%eth0") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "192.168.1.40:80") }
+        assertFailsWith<IllegalArgumentException> { base.copy(host = "192.168.1.40/evil") }
+
+        assertFailsWith<IllegalArgumentException> { base.copy(httpPort = 0) }
+        assertFailsWith<IllegalArgumentException> { base.copy(httpPort = -1) }
+        assertFailsWith<IllegalArgumentException> { base.copy(httpPort = 65536) }
     }
 }

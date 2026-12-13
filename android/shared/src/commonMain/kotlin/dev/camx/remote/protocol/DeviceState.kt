@@ -36,6 +36,7 @@ data class DeviceState(
     val presets: List<Preset> = emptyList(),
 ) {
     init {
+        require(apiMinor >= 0) { "apiMinor must be non-negative" }
         require(firmware.isBoundedPrintableAscii()) {
             "firmware must be printable ASCII up to $MAX_WIRE_TEXT_LENGTH chars"
         }
@@ -73,8 +74,8 @@ data class Axis(
     init {
         require(degrees.isFinite()) { "axis degrees must be finite" }
         require(target.isFinite()) { "axis target must be finite" }
-        require(minimum.isFinite() && maximum.isFinite() && minimum < maximum) {
-            "axis limits must be finite with minimum < maximum"
+        require(minimum.isFinite() && maximum.isFinite() && minimum < maximum && (maximum - minimum).isFinite()) {
+            "axis limits must be finite with minimum < maximum and finite span"
         }
         require(speed.isFinite() && speed >= 0.0) { "axis speed must be finite and non-negative" }
     }

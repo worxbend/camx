@@ -8,11 +8,12 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
-import dev.camx.remote.client.isValidApiToken
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -23,16 +24,19 @@ import java.io.IOException
 import java.nio.file.Files
 import java.security.GeneralSecurityException
 import java.security.ProviderException
-import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
-import javax.crypto.Cipher
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -65,7 +69,7 @@ class StorageTest {
     @Test
     fun tokenStoreIsolatesKeysEncryptsAtRestAndRemovesCleanly() = runTest {
         withTempDataStore("tokens") { store, file ->
-            val cipher = JvmAesGcmTokenCipher()
+            val cipher = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())
             val tokenStore = TokenStore(store, cipher)
 
             assertNull(tokenStore.get("cam-a"))
@@ -91,7 +95,7 @@ class StorageTest {
     @Test
     fun tokenStoreMigratesLegacyPlaintextOnReadAndHandlesUndecryptableFallback() = runTest {
         withTempDataStore("tokens-migration") { store, file ->
-            val cipher = JvmAesGcmTokenCipher()
+            val cipher = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())
             val tokenStore = TokenStore(store, cipher)
 
             // Seed legacy unprefixed plaintext entries directly in DataStore.
@@ -115,7 +119,7 @@ class StorageTest {
             assertNull(tokenStore.get("corrupt-v1"))
 
             // A different key (simulating key rotation / invalidation) yields null rather than crashing.
-            val rotatedStore = TokenStore(store, JvmAesGcmTokenCipher())
+            val rotatedStore = TokenStore(store, AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend(generateAes256Key())))
             assertNull(rotatedStore.get("legacy-ok"))
         }
     }
@@ -155,7 +159,7 @@ class StorageTest {
         val ioDispatcher = executor.asCoroutineDispatcher()
         try {
             withTempDataStore("tokens-dispatcher") { store, _ ->
-                val delegate = JvmAesGcmTokenCipher()
+                val delegate = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())
                 val encryptThreads = mutableListOf<String>()
                 val decryptThreads = mutableListOf<String>()
                 val recordingCipher = object : TokenCipher {
@@ -194,7 +198,7 @@ class StorageTest {
             fileName = "tokens-corrupt",
             preSeedCorruptBytes = byteArrayOf(0x00, 0xFF.toByte(), 0x13, 0x37, 0x42),
         ) { store, _ ->
-            val cipher = JvmAesGcmTokenCipher()
+            val cipher = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())
             val tokenStore = TokenStore(store, cipher)
             assertNull(tokenStore.get("any"))
 
@@ -204,12 +208,12 @@ class StorageTest {
         }
 
         val throwingStore = FailingReadDataStore(IOException("disk read failed"))
-        val tokenStore = TokenStore(throwingStore, JvmAesGcmTokenCipher())
+        val tokenStore = TokenStore(throwingStore, AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend()))
         assertFailsWith<IOException> { tokenStore.get("cam-1") }
 
         val unexpectedStore = FailingReadDataStore(IllegalStateException("unexpected failure"))
         assertFailsWith<IllegalStateException> {
-            TokenStore(unexpectedStore, JvmAesGcmTokenCipher()).get("cam-1")
+            TokenStore(unexpectedStore, AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())).get("cam-1")
         }
 
         // TokenStore.get must return null and skip migration when cipher.decrypt yields an invalid token,
@@ -307,6 +311,214 @@ class StorageTest {
         assertEquals(DecryptResult.Invalid, cipher.decrypt("v1:a:b:c"))
         assertEquals(DecryptResult.Invalid, cipher.decrypt("v1:!!!:@@@"))
         assertEquals(DecryptResult.Invalid, cipher.decrypt("v1:AAAA:BBBB"))
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherRoundTripsDetectsTamperingAndValidatesDecryptedPlaintext() {
+        val backend = InMemoryTokenKeyBackend()
+        val cipher = AndroidKeyStoreTokenCipher(backend)
+
+        val firstEncrypted = cipher.encrypt("camera-api-token-42")
+        val secondEncrypted = cipher.encrypt("camera-api-token-42")
+        assertTrue(firstEncrypted.startsWith("v1:"))
+        assertFalse(firstEncrypted.contains("camera-api-token-42"))
+        assertNotEquals(firstEncrypted, secondEncrypted, "randomized IV should produce distinct ciphertexts")
+        assertEquals(1, backend.generateCount.get(), "subsequent encryptions should reuse the existing key")
+        assertEquals(
+            DecryptResult.Decrypted("camera-api-token-42", needsMigration = false),
+            cipher.decrypt(firstEncrypted),
+        )
+        assertEquals(
+            DecryptResult.Decrypted("camera-api-token-42", needsMigration = false),
+            cipher.decrypt(secondEncrypted),
+        )
+
+        val (iv, ciphertext) = assertNotNull(AndroidKeyStoreTokenCipher.decodeV1(firstEncrypted))
+        val tamperedIv = iv.copyOf().apply { this[0] = (this[0].toInt() xor 0x01).toByte() }
+        val tamperedCiphertext = ciphertext.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 0x01).toByte() }
+        assertEquals(DecryptResult.Invalid, cipher.decrypt(AndroidKeyStoreTokenCipher.encodeV1(tamperedIv, ciphertext)))
+        assertEquals(DecryptResult.Invalid, cipher.decrypt(AndroidKeyStoreTokenCipher.encodeV1(iv, tamperedCiphertext)))
+
+        // Encrypted plaintext that violates the API token contract must be rejected on decrypt.
+        val invalidTokenPayload = cipher.encrypt("invalid token with space")
+        assertEquals(DecryptResult.Invalid, cipher.decrypt(invalidTokenPayload))
+
+        // Key rotation invalidates payloads encrypted under the old key.
+        backend.currentKey = generateAes256Key()
+        assertEquals(DecryptResult.Invalid, cipher.decrypt(firstEncrypted))
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherRotatesInvalidatedPreExistingKeyOnceAndFailsFreshKeyWithoutRetry() {
+        val preExistingCases: List<SecretKey> = listOf(
+            invalidAesLengthKey(),
+            providerFailingKey(),
+        )
+        for (brokenPreExistingKey in preExistingCases) {
+            val backend = InMemoryTokenKeyBackend(initialKey = brokenPreExistingKey)
+            val cipher = AndroidKeyStoreTokenCipher(backend)
+
+            val encrypted = cipher.encrypt("rotated-token-ok")
+            assertEquals(1, backend.deleteCount.get())
+            assertEquals(1, backend.generateCount.get())
+            assertEquals(
+                DecryptResult.Decrypted("rotated-token-ok", needsMigration = false),
+                cipher.decrypt(encrypted),
+            )
+        }
+
+        val freshFailureCases: List<Pair<() -> SecretKey, (Throwable) -> Boolean>> = listOf(
+            ::invalidAesLengthKey to { it is GeneralSecurityException },
+            { providerFailingKey() } to { it is ProviderException },
+        )
+        for ((brokenFactory, matchesCause) in freshFailureCases) {
+            val backend = InMemoryTokenKeyBackend(initialKey = null, keyFactory = brokenFactory)
+            val cipher = AndroidKeyStoreTokenCipher(backend)
+
+            val failure = assertFailsWith<IOException> { cipher.encrypt("fresh-token-fail") }
+            assertTrue(
+                generateSequence<Throwable>(failure) { it.cause }.any(matchesCause),
+                "expected matching KeyStore exception in cause chain",
+            )
+            assertEquals(0, backend.deleteCount.get(), "freshly generated key failure must not delete or retry")
+            assertEquals(1, backend.generateCount.get(), "freshly generated key failure must not regenerate")
+        }
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherReturnsInvalidWhenExistingKeyMissingOrLoadFails() {
+        val seedBackend = InMemoryTokenKeyBackend()
+        val encrypted = AndroidKeyStoreTokenCipher(seedBackend).encrypt("valid-token-abc")
+
+        val missingKeyCipher = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend(initialKey = null))
+        assertEquals(DecryptResult.Invalid, missingKeyCipher.decrypt(encrypted))
+
+        val loadFailures: List<() -> Throwable> = listOf(
+            { GeneralSecurityException("keystore locked") },
+            { ProviderException("KeyMint unavailable") },
+            { IOException("keystore io failure") },
+        )
+        for (failure in loadFailures) {
+            val failingLoadBackend = InMemoryTokenKeyBackend(onLoad = { throw failure() })
+            assertEquals(DecryptResult.Invalid, AndroidKeyStoreTokenCipher(failingLoadBackend).decrypt(encrypted))
+        }
+    }
+
+    @Test
+    fun androidKeyStoreTokenCipherConcurrentEncryptAfterInvalidationRotatesKeyOnlyOnce() {
+        val bothObservedInvalidatedKey = CyclicBarrier(2)
+        val invalidatedKey = providerFailingKey {
+            bothObservedInvalidatedKey.await(5, TimeUnit.SECONDS)
+        }
+        val backend = InMemoryTokenKeyBackend(initialKey = invalidatedKey)
+        val cipher = AndroidKeyStoreTokenCipher(backend)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val first = executor.submit<String> { cipher.encrypt("concurrent-token-1") }
+            val second = executor.submit<String> { cipher.encrypt("concurrent-token-2") }
+
+            val encryptedFirst = first.get(10, TimeUnit.SECONDS)
+            val encryptedSecond = second.get(10, TimeUnit.SECONDS)
+
+            assertEquals(1, backend.deleteCount.get(), "concurrent rotation must delete key alias only once")
+            assertEquals(1, backend.generateCount.get(), "concurrent rotation must generate a single replacement key")
+            assertEquals(
+                DecryptResult.Decrypted("concurrent-token-1", needsMigration = false),
+                cipher.decrypt(encryptedFirst),
+            )
+            assertEquals(
+                DecryptResult.Decrypted("concurrent-token-2", needsMigration = false),
+                cipher.decrypt(encryptedSecond),
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun decryptResultToStringRedactsPlaintextToken() {
+        val secret = "super-secret-token-98765"
+        val current = DecryptResult.Decrypted(secret, needsMigration = false).toString()
+        val legacy = DecryptResult.Decrypted(secret, needsMigration = true).toString()
+
+        assertEquals("Decrypted(token=[REDACTED], needsMigration=false)", current)
+        assertEquals("Decrypted(token=[REDACTED], needsMigration=true)", legacy)
+        assertFalse(current.contains(secret))
+        assertFalse(legacy.contains(secret))
+    }
+
+    @Test
+    fun tokenStoreMigrationCasPreservesConcurrentPutAndRemove() = runTest {
+        val executor = Executors.newFixedThreadPool(2)
+        val ioDispatcher = executor.asCoroutineDispatcher()
+        try {
+            withTempDataStore("tokens-cas-put") { store, _ ->
+                store.edit { prefs ->
+                    prefs[stringPreferencesKey("token:cam-cas")] = "legacy-token-v1"
+                }
+                val migrationEncryptStarted = CompletableDeferred<Unit>()
+                val releaseMigration = CountDownLatch(1)
+                val tokenStore = TokenStore(
+                    store = store,
+                    cipher = pausedMigrationCipher("legacy-token-v1", migrationEncryptStarted, releaseMigration),
+                    ioDispatcher = ioDispatcher,
+                )
+
+                val readJob = async(Dispatchers.Default) { tokenStore.get("cam-cas") }
+                migrationEncryptStarted.await()
+
+                tokenStore.put("cam-cas", "fresh-token-v2")
+                releaseMigration.countDown()
+
+                assertEquals("legacy-token-v1", readJob.await())
+                assertEquals("fresh-token-v2", tokenStore.get("cam-cas"))
+            }
+
+            withTempDataStore("tokens-cas-remove") { store, _ ->
+                store.edit { prefs ->
+                    prefs[stringPreferencesKey("token:cam-cas-rm")] = "legacy-token-v1"
+                }
+                val migrationEncryptStarted = CompletableDeferred<Unit>()
+                val releaseMigration = CountDownLatch(1)
+                val tokenStore = TokenStore(
+                    store = store,
+                    cipher = pausedMigrationCipher("legacy-token-v1", migrationEncryptStarted, releaseMigration),
+                    ioDispatcher = ioDispatcher,
+                )
+
+                val readJob = async(Dispatchers.Default) { tokenStore.get("cam-cas-rm") }
+                migrationEncryptStarted.await()
+
+                tokenStore.remove("cam-cas-rm")
+                releaseMigration.countDown()
+
+                assertEquals("legacy-token-v1", readJob.await())
+                assertNull(tokenStore.get("cam-cas-rm"))
+                assertNull(store.data.first()[stringPreferencesKey("token:cam-cas-rm")])
+            }
+        } finally {
+            ioDispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    private fun pausedMigrationCipher(
+        blockedPlaintext: String,
+        started: CompletableDeferred<Unit>,
+        release: CountDownLatch,
+    ): TokenCipher {
+        val delegate = AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend())
+        return object : TokenCipher {
+            override fun encrypt(plaintext: String): String {
+                if (plaintext == blockedPlaintext) {
+                    started.complete(Unit)
+                    assertTrue(release.await(5, TimeUnit.SECONDS))
+                }
+                return delegate.encrypt(plaintext)
+            }
+
+            override fun decrypt(stored: String): DecryptResult = delegate.decrypt(stored)
+        }
     }
 
     @Test
@@ -413,39 +625,43 @@ class StorageTest {
     }
 }
 
-private class JvmAesGcmTokenCipher : TokenCipher {
-    private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-    private val rng = SecureRandom()
+private class InMemoryTokenKeyBackend(
+    initialKey: SecretKey? = null,
+    private val onLoad: (() -> SecretKey?)? = null,
+    private val keyFactory: () -> SecretKey = ::generateAes256Key,
+) : TokenKeyBackend {
+    @Volatile
+    var currentKey: SecretKey? = initialKey
+    val deleteCount = AtomicInteger(0)
+    val generateCount = AtomicInteger(0)
 
-    override fun encrypt(plaintext: String): String {
-        val iv = ByteArray(AndroidKeyStoreTokenCipher.GCM_IV_BYTES).also(rng::nextBytes)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
-        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-        return AndroidKeyStoreTokenCipher.encodeV1(iv, ciphertext)
+    override fun loadKey(): SecretKey? = if (onLoad != null) onLoad.invoke() else currentKey
+
+    override fun deleteKey() {
+        deleteCount.incrementAndGet()
+        currentKey = null
     }
 
-    override fun decrypt(stored: String): DecryptResult {
-        if (!stored.startsWith("v1:")) {
-            return if (isValidApiToken(stored)) {
-                DecryptResult.Decrypted(stored, needsMigration = true)
-            } else {
-                DecryptResult.Invalid
-            }
-        }
-        val (iv, ciphertext) = AndroidKeyStoreTokenCipher.decodeV1(stored) ?: return DecryptResult.Invalid
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-            val plaintext = cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
-            if (isValidApiToken(plaintext)) {
-                DecryptResult.Decrypted(plaintext, needsMigration = false)
-            } else {
-                DecryptResult.Invalid
-            }
-        } catch (_: GeneralSecurityException) {
-            DecryptResult.Invalid
-        }
+    override fun generateKey(): SecretKey {
+        generateCount.incrementAndGet()
+        return keyFactory().also { currentKey = it }
+    }
+}
+
+private fun generateAes256Key(): SecretKey =
+    KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+
+private fun invalidAesLengthKey(): SecretKey =
+    SecretKeySpec(ByteArray(7) { 1 }, "AES")
+
+private fun providerFailingKey(
+    beforeThrow: () -> Unit = {},
+): SecretKey = object : SecretKey {
+    override fun getAlgorithm(): String = "AES"
+    override fun getFormat(): String = "RAW"
+    override fun getEncoded(): ByteArray {
+        beforeThrow()
+        throw ProviderException("KeyMint invalidated")
     }
 }
 
