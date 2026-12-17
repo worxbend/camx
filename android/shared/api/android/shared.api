@@ -1,0 +1,737 @@
+public final class dev/camx/remote/AndroidPlatformKt {
+	public static final fun beaconDatagrams (Landroid/content/Context;)Lkotlinx/coroutines/flow/Flow;
+	public static final fun beaconDatagrams (Landroid/content/Context;Lkotlinx/coroutines/CoroutineDispatcher;)Lkotlinx/coroutines/flow/Flow;
+	public static synthetic fun beaconDatagrams$default (Landroid/content/Context;Lkotlinx/coroutines/CoroutineDispatcher;ILjava/lang/Object;)Lkotlinx/coroutines/flow/Flow;
+	public static final fun camxHttpClient ()Lio/ktor/client/HttpClient;
+}
+
+public final class dev/camx/remote/client/CamxClient : dev/camx/remote/client/CamxTransport {
+	public fun <init> (Lio/ktor/client/HttpClient;Ljava/lang/String;Ljava/lang/String;)V
+	public fun command (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public fun readState (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/camx/remote/client/CamxClientKt {
+	public static final field API_TOKEN_MAX_BYTES I
+	public static final field MAX_COMMAND_BYTES I
+	public static final field REQUEST_TIMEOUT_MS J
+	public static final fun camxDefaults (Lio/ktor/client/HttpClientConfig;)V
+	public static final fun isValidApiToken (Ljava/lang/String;)Z
+}
+
+public abstract interface class dev/camx/remote/client/CamxTransport {
+	public abstract fun command (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public abstract fun readState (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/camx/remote/client/FailureKind : java/lang/Enum {
+	public static final field InvalidPayload Ldev/camx/remote/client/FailureKind;
+	public static final field InvalidRequest Ldev/camx/remote/client/FailureKind;
+	public static final field Network Ldev/camx/remote/client/FailureKind;
+	public static final field UnexpectedStatus Ldev/camx/remote/client/FailureKind;
+	public static final field Unknown Ldev/camx/remote/client/FailureKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/camx/remote/client/FailureKind;
+	public static fun values ()[Ldev/camx/remote/client/FailureKind;
+}
+
+public abstract interface class dev/camx/remote/client/Reply {
+}
+
+public final class dev/camx/remote/client/Reply$Failed : dev/camx/remote/client/Reply {
+	public fun <init> (Ljava/lang/String;Ldev/camx/remote/client/FailureKind;)V
+	public synthetic fun <init> (Ljava/lang/String;Ldev/camx/remote/client/FailureKind;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ldev/camx/remote/client/FailureKind;
+	public final fun copy (Ljava/lang/String;Ldev/camx/remote/client/FailureKind;)Ldev/camx/remote/client/Reply$Failed;
+	public static synthetic fun copy$default (Ldev/camx/remote/client/Reply$Failed;Ljava/lang/String;Ldev/camx/remote/client/FailureKind;ILjava/lang/Object;)Ldev/camx/remote/client/Reply$Failed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKind ()Ldev/camx/remote/client/FailureKind;
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/client/Reply$State : dev/camx/remote/client/Reply {
+	public fun <init> (ILdev/camx/remote/protocol/DeviceState;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ldev/camx/remote/protocol/DeviceState;
+	public final fun copy (ILdev/camx/remote/protocol/DeviceState;)Ldev/camx/remote/client/Reply$State;
+	public static synthetic fun copy$default (Ldev/camx/remote/client/Reply$State;ILdev/camx/remote/protocol/DeviceState;ILjava/lang/Object;)Ldev/camx/remote/client/Reply$State;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAccepted ()Z
+	public final fun getHttpStatus ()I
+	public final fun getState ()Ldev/camx/remote/protocol/DeviceState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/client/Reply$Timeout : dev/camx/remote/client/Reply {
+	public static final field INSTANCE Ldev/camx/remote/client/Reply$Timeout;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/client/Reply$Unauthorized : dev/camx/remote/client/Reply {
+	public static final field INSTANCE Ldev/camx/remote/client/Reply$Unauthorized;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/discovery/Datagram {
+	public fun <init> ([BLjava/lang/String;)V
+	public final fun getPayload ()[B
+	public final fun getSourceHost ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/discovery/DeviceRegistry {
+	public fun <init> ()V
+	public fun <init> (J)V
+	public synthetic fun <init> (JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun addManual (Ljava/lang/String;I)Ldev/camx/remote/discovery/FoundDevice;
+	public final fun expire (J)V
+	public final fun getDevices ()Lkotlinx/coroutines/flow/StateFlow;
+	public final fun onBeacon (Ldev/camx/remote/protocol/Beacon;J)V
+	public final fun removeManual (Ljava/lang/String;)V
+	public final fun replaceManual (Ljava/lang/Iterable;)V
+}
+
+public final class dev/camx/remote/discovery/DeviceRegistryKt {
+	public static final field BEACON_EXPIRY_MS J
+	public static final field DEFAULT_HTTP_PORT I
+	public static final field MAX_DISCOVERED_DEVICES I
+	public static final fun parseManualAddress (Ljava/lang/String;)Lkotlin/Pair;
+}
+
+public final class dev/camx/remote/discovery/FoundDevice {
+	public static final field Companion Ldev/camx/remote/discovery/FoundDevice$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/Long;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()I
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ljava/lang/Long;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/Long;)Ldev/camx/remote/discovery/FoundDevice;
+	public static synthetic fun copy$default (Ldev/camx/remote/discovery/FoundDevice;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/Long;ILjava/lang/Object;)Ldev/camx/remote/discovery/FoundDevice;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBaseUrl ()Ljava/lang/String;
+	public final fun getFirmware ()Ljava/lang/String;
+	public final fun getHost ()Ljava/lang/String;
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getLastSeenMs ()Ljava/lang/Long;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getPort ()I
+	public fun hashCode ()I
+	public final fun isManual ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/discovery/FoundDevice$Companion {
+	public final fun manual (Ljava/lang/String;I)Ldev/camx/remote/discovery/FoundDevice;
+}
+
+public final class dev/camx/remote/protocol/Axis {
+	public static final field Companion Ldev/camx/remote/protocol/Axis$Companion;
+	public fun <init> (DDDDD)V
+	public synthetic fun <init> (DDDDDILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()D
+	public final fun component2 ()D
+	public final fun component3 ()D
+	public final fun component4 ()D
+	public final fun component5 ()D
+	public final fun copy (DDDDD)Ldev/camx/remote/protocol/Axis;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Axis;DDDDDILjava/lang/Object;)Ldev/camx/remote/protocol/Axis;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDegrees ()D
+	public final fun getMaximum ()D
+	public final fun getMinimum ()D
+	public final fun getSpeed ()D
+	public final fun getTarget ()D
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final synthetic class dev/camx/remote/protocol/Axis$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Axis$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/camx/remote/protocol/Axis;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/camx/remote/protocol/Axis;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Axis$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Beacon {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()I
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ldev/camx/remote/protocol/Beacon;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Beacon;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/Object;)Ldev/camx/remote/protocol/Beacon;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFirmware ()Ljava/lang/String;
+	public final fun getHost ()Ljava/lang/String;
+	public final fun getHttpPort ()I
+	public final fun getId ()Ljava/lang/String;
+	public final fun getModel ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/BeaconKt {
+	public static final field BEACON_MAX_BYTES I
+	public static final field BEACON_PORT I
+	public static final fun getVALID_PORT_RANGE ()Lkotlin/ranges/IntRange;
+	public static final fun parseBeacon ([BLjava/lang/String;)Ldev/camx/remote/protocol/Beacon;
+}
+
+public abstract class dev/camx/remote/protocol/Command {
+	public synthetic fun <init> (Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun encode (Ljava/lang/Long;Ljava/lang/Long;)Ljava/lang/String;
+	public fun getNeedsOwnership ()Z
+	public final fun getOp ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Arm : dev/camx/remote/protocol/Command {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Command$Arm;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Center : dev/camx/remote/protocol/Command {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Command$Center;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getNeedsOwnership ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Disarm : dev/camx/remote/protocol/Command {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Command$Disarm;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Heartbeat : dev/camx/remote/protocol/Command {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Command$Heartbeat;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Jog : dev/camx/remote/protocol/Command {
+	public fun <init> (Ldev/camx/remote/protocol/JogVector;)V
+	public final fun component1 ()Ldev/camx/remote/protocol/JogVector;
+	public final fun copy (Ldev/camx/remote/protocol/JogVector;)Ldev/camx/remote/protocol/Command$Jog;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$Jog;Ldev/camx/remote/protocol/JogVector;ILjava/lang/Object;)Ldev/camx/remote/protocol/Command$Jog;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getNeedsOwnership ()Z
+	public final fun getVector ()Ldev/camx/remote/protocol/JogVector;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Motion : dev/camx/remote/protocol/Command {
+	public fun <init> (D)V
+	public final fun component1 ()D
+	public final fun copy (D)Ldev/camx/remote/protocol/Command$Motion;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$Motion;DILjava/lang/Object;)Ldev/camx/remote/protocol/Command$Motion;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSpeed ()D
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$PresetClear : dev/camx/remote/protocol/Command {
+	public fun <init> (I)V
+	public final fun component1 ()I
+	public final fun copy (I)Ldev/camx/remote/protocol/Command$PresetClear;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$PresetClear;IILjava/lang/Object;)Ldev/camx/remote/protocol/Command$PresetClear;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSlot ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$PresetMove : dev/camx/remote/protocol/Command {
+	public fun <init> (I)V
+	public final fun component1 ()I
+	public final fun copy (I)Ldev/camx/remote/protocol/Command$PresetMove;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$PresetMove;IILjava/lang/Object;)Ldev/camx/remote/protocol/Command$PresetMove;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getNeedsOwnership ()Z
+	public final fun getSlot ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$PresetSave : dev/camx/remote/protocol/Command {
+	public fun <init> (ILjava/lang/String;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (ILjava/lang/String;)Ldev/camx/remote/protocol/Command$PresetSave;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$PresetSave;ILjava/lang/String;ILjava/lang/Object;)Ldev/camx/remote/protocol/Command$PresetSave;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getName ()Ljava/lang/String;
+	public final fun getSlot ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Reference : dev/camx/remote/protocol/Command {
+	public fun <init> (DD)V
+	public final fun component1 ()D
+	public final fun component2 ()D
+	public final fun copy (DD)Ldev/camx/remote/protocol/Command$Reference;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Command$Reference;DDILjava/lang/Object;)Ldev/camx/remote/protocol/Command$Reference;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPan ()D
+	public final fun getTilt ()D
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/Command$Stop : dev/camx/remote/protocol/Command {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Command$Stop;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/CommandKt {
+	public static final field MAX_SEQ J
+	public static final field PRESET_NAME_MAX I
+	public static final field PRESET_SLOTS I
+	public static final field SPEED_SCALE_MAX D
+	public static final field SPEED_SCALE_MIN D
+	public static final field SPEED_SCALE_STEP D
+	public static final fun isValidPresetName (Ljava/lang/String;)Z
+	public static final fun isValidPresetSlot (I)Z
+	public static final fun isValidSpeedScale (D)Z
+}
+
+public final class dev/camx/remote/protocol/DeviceState {
+	public static final field Companion Ldev/camx/remote/protocol/DeviceState$Companion;
+	public fun <init> (Ljava/lang/String;IILjava/lang/String;JJZZZZZZLjava/lang/String;ZZZDLdev/camx/remote/protocol/MotionScales;Ljava/util/List;Ldev/camx/remote/protocol/Pose;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/lang/String;IILjava/lang/String;JJZZZZZZLjava/lang/String;ZZZDLdev/camx/remote/protocol/MotionScales;Ljava/util/List;Ldev/camx/remote/protocol/Pose;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Z
+	public final fun component11 ()Z
+	public final fun component12 ()Z
+	public final fun component13 ()Ljava/lang/String;
+	public final fun component14 ()Z
+	public final fun component15 ()Z
+	public final fun component16 ()Z
+	public final fun component17 ()D
+	public final fun component18 ()Ldev/camx/remote/protocol/MotionScales;
+	public final fun component19 ()Ljava/util/List;
+	public final fun component2 ()I
+	public final fun component20 ()Ldev/camx/remote/protocol/Pose;
+	public final fun component21 ()Ljava/util/List;
+	public final fun component3 ()I
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()J
+	public final fun component6 ()J
+	public final fun component7 ()Z
+	public final fun component8 ()Z
+	public final fun component9 ()Z
+	public final fun copy (Ljava/lang/String;IILjava/lang/String;JJZZZZZZLjava/lang/String;ZZZDLdev/camx/remote/protocol/MotionScales;Ljava/util/List;Ldev/camx/remote/protocol/Pose;Ljava/util/List;)Ldev/camx/remote/protocol/DeviceState;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/DeviceState;Ljava/lang/String;IILjava/lang/String;JJZZZZZZLjava/lang/String;ZZZDLdev/camx/remote/protocol/MotionScales;Ljava/util/List;Ldev/camx/remote/protocol/Pose;Ljava/util/List;ILjava/lang/Object;)Ldev/camx/remote/protocol/DeviceState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getApi ()I
+	public final fun getApiMinor ()I
+	public final fun getArmed ()Z
+	public final fun getAxes ()Ljava/util/List;
+	public final fun getCommissioned ()Z
+	public final fun getEpoch ()J
+	public final fun getEta ()D
+	public final fun getFault ()Ljava/lang/String;
+	public final fun getFaultCode ()Ldev/camx/remote/protocol/FirmwareCode;
+	public final fun getFirmware ()Ljava/lang/String;
+	public final fun getHasFault ()Z
+	public final fun getJogging ()Z
+	public final fun getLastPose ()Ldev/camx/remote/protocol/Pose;
+	public final fun getMotion ()Ldev/camx/remote/protocol/MotionScales;
+	public final fun getMoving ()Z
+	public final fun getPan ()Ldev/camx/remote/protocol/Axis;
+	public final fun getPresets ()Ljava/util/List;
+	public final fun getQueued ()Z
+	public final fun getReferenced ()Z
+	public final fun getResult ()Ljava/lang/String;
+	public final fun getResultCode ()Ldev/camx/remote/protocol/FirmwareCode;
+	public final fun getSeq ()J
+	public final fun getSettingsDirty ()Z
+	public final fun getStopped ()Z
+	public final fun getStorageOk ()Z
+	public final fun getSupportsV11 ()Z
+	public final fun getTilt ()Ldev/camx/remote/protocol/Axis;
+	public fun hashCode ()I
+	public final fun isTimingFault ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final synthetic class dev/camx/remote/protocol/DeviceState$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/camx/remote/protocol/DeviceState$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/camx/remote/protocol/DeviceState;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/camx/remote/protocol/DeviceState;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/DeviceState$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/DeviceStateKt {
+	public static final fun parseDeviceState (Ljava/lang/String;)Ldev/camx/remote/protocol/DeviceState;
+}
+
+public abstract interface class dev/camx/remote/protocol/FirmwareCode {
+	public static final field Companion Ldev/camx/remote/protocol/FirmwareCode$Companion;
+	public abstract fun getWireValue ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Busy : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Busy;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Companion {
+	public final fun fromWire (Ljava/lang/String;)Ldev/camx/remote/protocol/FirmwareCode;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Invalid : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Invalid;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$NotArmed : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$NotArmed;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$NotReferenced : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$NotReferenced;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Ok : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Ok;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Range : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Range;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Stale : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Stale;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Stopped : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Stopped;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Storage : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$Storage;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$TimingFault : dev/camx/remote/protocol/FirmwareCode {
+	public static final field INSTANCE Ldev/camx/remote/protocol/FirmwareCode$TimingFault;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/FirmwareCode$Unknown : dev/camx/remote/protocol/FirmwareCode {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ldev/camx/remote/protocol/FirmwareCode$Unknown;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/FirmwareCode$Unknown;Ljava/lang/String;ILjava/lang/Object;)Ldev/camx/remote/protocol/FirmwareCode$Unknown;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRaw ()Ljava/lang/String;
+	public fun getWireValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/JogVector {
+	public static final field Companion Ldev/camx/remote/protocol/JogVector$Companion;
+	public fun <init> (DD)V
+	public final fun component1 ()D
+	public final fun component2 ()D
+	public final fun copy (DD)Ldev/camx/remote/protocol/JogVector;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/JogVector;DDILjava/lang/Object;)Ldev/camx/remote/protocol/JogVector;
+	public final fun distanceTo (Ldev/camx/remote/protocol/JogVector;)D
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPan ()D
+	public final fun getTilt ()D
+	public fun hashCode ()I
+	public final fun isZero ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/protocol/JogVector$Companion {
+	public final fun getZero ()Ldev/camx/remote/protocol/JogVector;
+}
+
+public final class dev/camx/remote/protocol/JogVectorKt {
+	public static final field JOG_DEFAULT_DEAD_ZONE D
+	public static final field JOG_MIN D
+	public static final fun shapeJog (DDDD)Ldev/camx/remote/protocol/JogVector;
+	public static synthetic fun shapeJog$default (DDDDILjava/lang/Object;)Ldev/camx/remote/protocol/JogVector;
+}
+
+public final class dev/camx/remote/protocol/MotionScales {
+	public static final field Companion Ldev/camx/remote/protocol/MotionScales$Companion;
+	public fun <init> ()V
+	public fun <init> (DDD)V
+	public synthetic fun <init> (DDDILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()D
+	public final fun component2 ()D
+	public final fun component3 ()D
+	public final fun copy (DDD)Ldev/camx/remote/protocol/MotionScales;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/MotionScales;DDDILjava/lang/Object;)Ldev/camx/remote/protocol/MotionScales;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAccel ()D
+	public final fun getJerk ()D
+	public final fun getSpeed ()D
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final synthetic class dev/camx/remote/protocol/MotionScales$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/camx/remote/protocol/MotionScales$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/camx/remote/protocol/MotionScales;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/camx/remote/protocol/MotionScales;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/MotionScales$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Pose {
+	public static final field Companion Ldev/camx/remote/protocol/Pose$Companion;
+	public fun <init> ()V
+	public fun <init> (ZDD)V
+	public synthetic fun <init> (ZDDILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Z
+	public final fun component2 ()D
+	public final fun component3 ()D
+	public final fun copy (ZDD)Ldev/camx/remote/protocol/Pose;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Pose;ZDDILjava/lang/Object;)Ldev/camx/remote/protocol/Pose;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPan ()D
+	public final fun getTilt ()D
+	public final fun getValid ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final synthetic class dev/camx/remote/protocol/Pose$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Pose$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/camx/remote/protocol/Pose;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/camx/remote/protocol/Pose;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Pose$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Preset {
+	public static final field Companion Ldev/camx/remote/protocol/Preset$Companion;
+	public fun <init> ()V
+	public fun <init> (ZDDLjava/lang/String;)V
+	public synthetic fun <init> (ZDDLjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Z
+	public final fun component2 ()D
+	public final fun component3 ()D
+	public final fun component4 ()Ljava/lang/String;
+	public final fun copy (ZDDLjava/lang/String;)Ldev/camx/remote/protocol/Preset;
+	public static synthetic fun copy$default (Ldev/camx/remote/protocol/Preset;ZDDLjava/lang/String;ILjava/lang/Object;)Ldev/camx/remote/protocol/Preset;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getName ()Ljava/lang/String;
+	public final fun getPan ()D
+	public final fun getTilt ()D
+	public final fun getValid ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final synthetic class dev/camx/remote/protocol/Preset$$serializer : kotlinx/serialization/internal/GeneratedSerializer {
+	public static final field INSTANCE Ldev/camx/remote/protocol/Preset$$serializer;
+	public final fun childSerializers ()[Lkotlinx/serialization/KSerializer;
+	public final fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ldev/camx/remote/protocol/Preset;
+	public synthetic fun deserialize (Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;
+	public final fun getDescriptor ()Lkotlinx/serialization/descriptors/SerialDescriptor;
+	public final fun serialize (Lkotlinx/serialization/encoding/Encoder;Ldev/camx/remote/protocol/Preset;)V
+	public synthetic fun serialize (Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V
+	public fun typeParametersSerializers ()[Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/protocol/Preset$Companion {
+	public final fun serializer ()Lkotlinx/serialization/KSerializer;
+}
+
+public final class dev/camx/remote/session/CamxSession {
+	public fun <init> (Ldev/camx/remote/client/CamxTransport;Lkotlinx/coroutines/CoroutineScope;Lkotlin/jvm/functions/Function0;Ldev/camx/remote/session/SessionTiming;)V
+	public synthetic fun <init> (Ldev/camx/remote/client/CamxTransport;Lkotlinx/coroutines/CoroutineScope;Lkotlin/jvm/functions/Function0;Ldev/camx/remote/session/SessionTiming;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun close ()V
+	public final fun getNotices ()Lkotlinx/coroutines/flow/Flow;
+	public final fun getState ()Lkotlinx/coroutines/flow/StateFlow;
+	public final fun needsEmergencyStop ()Z
+	public final fun onBackground ()V
+	public final fun send (Ldev/camx/remote/protocol/Command;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun setJog (Ldev/camx/remote/protocol/JogVector;)V
+	public final fun start ()V
+	public final fun stop ()V
+	public final fun stopAndAwait (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class dev/camx/remote/session/Link : java/lang/Enum {
+	public static final field Connecting Ldev/camx/remote/session/Link;
+	public static final field Offline Ldev/camx/remote/session/Link;
+	public static final field Online Ldev/camx/remote/session/Link;
+	public static final field Unauthorized Ldev/camx/remote/session/Link;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ldev/camx/remote/session/Link;
+	public static fun values ()[Ldev/camx/remote/session/Link;
+}
+
+public final class dev/camx/remote/session/MessagesKt {
+	public static final field MSG_INVALID_ADDRESS Ljava/lang/String;
+	public static final field MSG_NOT_OWNED Ljava/lang/String;
+	public static final field MSG_OFFLINE Ljava/lang/String;
+	public static final field MSG_SEQ_EXHAUSTED Ljava/lang/String;
+	public static final field MSG_STOP_UNCONFIRMED Ljava/lang/String;
+	public static final field MSG_UNAUTHORIZED Ljava/lang/String;
+	public static final field MSG_UNEXPECTED_REPLY Ljava/lang/String;
+	public static final fun friendlyResult (Ldev/camx/remote/protocol/FirmwareCode;)Ljava/lang/String;
+	public static final fun friendlyResult (Ljava/lang/String;)Ljava/lang/String;
+	public static final fun msgCommandFailed (Ljava/lang/String;)Ljava/lang/String;
+	public static final fun msgRefreshFailed (Ldev/camx/remote/client/FailureKind;)Ljava/lang/String;
+	public static final fun msgTimeout (Ljava/lang/String;)Ljava/lang/String;
+}
+
+public final class dev/camx/remote/session/Notice {
+	public fun <init> (JLjava/lang/String;)V
+	public final fun component1 ()J
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (JLjava/lang/String;)Ldev/camx/remote/session/Notice;
+	public static synthetic fun copy$default (Ldev/camx/remote/session/Notice;JLjava/lang/String;ILjava/lang/Object;)Ldev/camx/remote/session/Notice;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()J
+	public final fun getText ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/session/SessionState {
+	public fun <init> ()V
+	public fun <init> (Ldev/camx/remote/session/Link;Ldev/camx/remote/protocol/DeviceState;ZZLjava/lang/String;Ldev/camx/remote/session/Notice;)V
+	public synthetic fun <init> (Ldev/camx/remote/session/Link;Ldev/camx/remote/protocol/DeviceState;ZZLjava/lang/String;Ldev/camx/remote/session/Notice;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ldev/camx/remote/session/Link;
+	public final fun component2 ()Ldev/camx/remote/protocol/DeviceState;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ldev/camx/remote/session/Notice;
+	public final fun copy (Ldev/camx/remote/session/Link;Ldev/camx/remote/protocol/DeviceState;ZZLjava/lang/String;Ldev/camx/remote/session/Notice;)Ldev/camx/remote/session/SessionState;
+	public static synthetic fun copy$default (Ldev/camx/remote/session/SessionState;Ldev/camx/remote/session/Link;Ldev/camx/remote/protocol/DeviceState;ZZLjava/lang/String;Ldev/camx/remote/session/Notice;ILjava/lang/Object;)Ldev/camx/remote/session/SessionState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDevice ()Ldev/camx/remote/protocol/DeviceState;
+	public final fun getJogActive ()Z
+	public final fun getLink ()Ldev/camx/remote/session/Link;
+	public final fun getNotice ()Ldev/camx/remote/session/Notice;
+	public final fun getOwned ()Z
+	public final fun getPendingOp ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class dev/camx/remote/session/SessionTiming {
+	public fun <init> ()V
+	public fun <init> (JJJJJJJD)V
+	public synthetic fun <init> (JJJJJJJDILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()J
+	public final fun component2 ()J
+	public final fun component3 ()J
+	public final fun component4 ()J
+	public final fun component5 ()J
+	public final fun component6 ()J
+	public final fun component7 ()J
+	public final fun component8 ()D
+	public final fun copy (JJJJJJJD)Ldev/camx/remote/session/SessionTiming;
+	public static synthetic fun copy$default (Ldev/camx/remote/session/SessionTiming;JJJJJJJDILjava/lang/Object;)Ldev/camx/remote/session/SessionTiming;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getHeartbeatMs ()J
+	public final fun getIdlePollMs ()J
+	public final fun getJogRenewMs ()J
+	public final fun getJogSettleMaxMs ()J
+	public final fun getJogSettleMs ()J
+	public final fun getPollMs ()J
+	public final fun getReaimThreshold ()D
+	public final fun getTickMs ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+

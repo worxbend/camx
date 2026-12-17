@@ -282,7 +282,9 @@ private fun buildStatusRowState(state: DeviceState?): StatusRowState {
         add(StatusBadge(if (state.armed) "Armed" else "Released", if (state.armed) Tone.Good else Tone.Neutral))
         add(StatusBadge(if (state.referenced) "Referenced" else "No reference", if (state.referenced) Tone.Good else Tone.Warn))
         add(motionBadge(state))
-        faultBadgeText(state.faultCode)?.let { add(StatusBadge(it, Tone.Bad)) }
+        // Firmware reports every STOP as fault "stopped"; the "STOP latched" badge already says so.
+        val faultRepeatsLatch = state.stopped && state.faultCode == FirmwareCode.Stopped
+        if (!faultRepeatsLatch) faultBadgeText(state.faultCode)?.let { add(StatusBadge(it, Tone.Bad)) }
         if (!state.storageOk) add(StatusBadge("Storage error", Tone.Bad))
         if (state.settingsDirty) add(StatusBadge("Unsaved until release", Tone.Warn))
     }
@@ -361,7 +363,7 @@ private fun computeJogHint(session: SessionState, state: DeviceState?): String =
     Link.Connecting -> "Connecting…"
     Link.Online -> when {
         state == null -> "Connecting…"
-        state.stopped -> stoppedJogHint(state.faultCode)
+        state.stopped -> stoppedJogHint(state.faultCode, armed = state.armed)
         !state.referenced -> "Set the reference to begin"
         !state.armed -> "Arm the motors to move"
         !session.owned -> "Armed by another session.\nDisarm, then arm here."
@@ -369,9 +371,13 @@ private fun computeJogHint(session: SessionState, state: DeviceState?): String =
     }
 }
 
-private fun stoppedJogHint(faultCode: FirmwareCode): String = when (faultCode) {
-    FirmwareCode.TimingFault ->
+/** Disarm keeps the latch (only reference clears it), so a released head is told the one remaining step. */
+private fun stoppedJogHint(faultCode: FirmwareCode, armed: Boolean): String = when (faultCode) {
+    FirmwareCode.TimingFault -> if (armed) {
         "Timing fault: position lost.\nDisarm, turn the head to a known pose,\nthen set the reference."
+    } else {
+        "Timing fault: position lost.\nTurn the head to a known pose,\nthen set the reference."
+    }
     FirmwareCode.Ok,
     FirmwareCode.Busy,
     FirmwareCode.NotArmed,
@@ -382,7 +388,11 @@ private fun stoppedJogHint(faultCode: FirmwareCode): String = when (faultCode) {
     FirmwareCode.Invalid,
     FirmwareCode.Storage,
     is FirmwareCode.Unknown,
-    -> "STOP latched.\nDisarm, then set the reference."
+    -> if (armed) {
+        "STOP latched.\nDisarm, then set the reference."
+    } else {
+        "STOP latched.\nSet the reference to clear it."
+    }
 }
 
 private fun faultBadgeText(faultCode: FirmwareCode): String? = when (faultCode) {

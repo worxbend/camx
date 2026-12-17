@@ -167,6 +167,11 @@ class CamxViewModel internal constructor(
         discoveryController.stop()
     }
 
+    /** Latest ACCESS_LOCAL_NETWORK grant state; only reported on API 37+, where it gates LAN traffic. */
+    internal fun onLocalNetworkAccessChanged(granted: Boolean) {
+        discoveryController.setLocalNetworkAccess(granted)
+    }
+
     /** Returns false when the text is not an IPv4 address with optional port. */
     internal fun addManual(input: String): Boolean {
         val (host, port) = parseManualAddress(input) ?: return false

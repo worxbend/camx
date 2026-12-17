@@ -3,10 +3,17 @@ package dev.camx.remote
 import dev.camx.remote.client.CamxClient
 import dev.camx.remote.client.FailureKind
 import dev.camx.remote.client.Reply
+import io.ktor.client.request.get
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.content.TextContent
 import kotlinx.coroutines.runBlocking
 import java.io.EOFException
 import java.io.InputStream
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -15,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -220,7 +228,72 @@ class WireFormatTest {
         assertEquals(1, connections.get(), "POST mutation must never be retried on connection drop")
     }
 
+    @Test
+    fun pooledConnectionDropNeverReplaysPostMutation() {
+        // OkHttp only replays a request after a failure on a reused (pooled) connection. CamxClient always
+        // sends `Connection: close`, so pool one with a raw keep-alive GET: this pins
+        // retryOnConnectionFailure(false) itself, which postDoesNotRetryWhenSocketClosesMidExchange cannot.
+        val server = newLoopbackServer()
+        val mutationsReceived = AtomicInteger(0)
+        val serverError = AtomicReference<Throwable?>(null)
+        val listener = thread(isDaemon = true) {
+            try {
+                server.accept().use { socket ->
+                    socket.soTimeout = SERVER_SO_TIMEOUT_MS
+                    val input = socket.getInputStream()
+                    readHttpRequest(input)
+                    socket.getOutputStream().apply {
+                        write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toByteArray(Charsets.ISO_8859_1))
+                        flush()
+                    }
+                    // Read the POST on the pooled connection, then drop it without replying.
+                    if (MUTATION_BODY in readHttpRequest(input)) mutationsReceived.incrementAndGet()
+                }
+                while (true) {
+                    server.accept().use { socket ->
+                        socket.soTimeout = SERVER_SO_TIMEOUT_MS
+                        if (MUTATION_BODY in readHttpRequest(socket.getInputStream())) {
+                            mutationsReceived.incrementAndGet()
+                        }
+                    }
+                }
+            } catch (_: SocketException) {
+                // Closing server after the client returns aborts accept() without waiting.
+            } catch (_: SocketTimeoutException) {
+                // Expected when no replay connection arrives.
+            } catch (t: Throwable) {
+                serverError.set(t)
+            }
+        }
+
+        try {
+            camxHttpClient().use { http ->
+                val url = "http://127.0.0.1:${server.localPort}/api/command"
+                runBlocking { assertEquals("ok", http.get(url).bodyAsText()) }
+                assertFails {
+                    runBlocking {
+                        http.post(url) { setBody(TextContent(MUTATION_BODY, ContentType.Application.Json)) }
+                    }
+                }
+            }
+        } finally {
+            server.close()
+            listener.join(SERVER_SO_TIMEOUT_MS.toLong())
+        }
+        assertFalse(listener.isAlive, "Server listener thread did not finish in time")
+        serverError.get()?.let { throw AssertionError("Server thread failed", it) }
+        assertEquals(1, mutationsReceived.get(), "POST mutation must never be replayed on a pooled connection")
+    }
+
+    @Test
+    fun camxHttpClientBypassesSystemProxy() {
+        camxHttpClient().use { http ->
+            assertEquals(Proxy.NO_PROXY, http.engine.config.proxy, "Bearer token must never be sent to an HTTP proxy")
+        }
+    }
+
     private companion object {
+        const val MUTATION_BODY = """{"op":"arm","epoch":1,"seq":1}"""
         const val SERVER_SO_TIMEOUT_MS = 5_000
         const val CR: Byte = 13
         const val LF: Byte = 10

@@ -51,7 +51,10 @@ data class SessionTiming(
     val jogSettleMaxMs: Long = 400,
     /** While waiting for braking to end before a new jog, poll this often. */
     val idlePollMs: Long = 150,
-    /** The firmware rejects a changed vector while jogging; re-aim (brake, wait, send) past this change. */
+    /**
+     * The firmware rejects a changed vector while jogging; re-aim (brake, wait, send) past this speed change.
+     * A reversed axis or a switch to the other axis always re-aims, whatever its size.
+     */
     val reaimThreshold: Double = 0.5,
 ) {
     init {
@@ -209,6 +212,9 @@ class CamxSession(
         armUnconfirmed = false
         stopPending = wasHazardous
         lastSentSeq = null
+        // STOP rotates the epoch on the camera, so the cached epoch/seq are stale even before the reply:
+        // the next command re-reads state instead of drawing a "stale" rejection blamed on another controller.
+        needsRefresh = true
         jogTracker.clearOnStop()
         owned = false
         publish()
@@ -292,7 +298,8 @@ class CamxSession(
 
     private fun markOffline(message: String) {
         lastOfflineMessage = message
-        if (link != Link.Offline) notify(message)
+        // An unconfirmed hazardous STOP outranks connectivity advice: keep telling the user to press STOP again.
+        if (link != Link.Offline) notify(if (stopPending) MSG_STOP_UNCONFIRMED else message)
         link = Link.Offline
         needsRefresh = true
         jogTracker.dropJog()

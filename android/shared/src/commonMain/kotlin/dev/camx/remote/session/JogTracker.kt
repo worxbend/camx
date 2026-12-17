@@ -47,12 +47,28 @@ internal class JogTracker {
             desired.isZero -> if (activeJog.isZero) JogAction.None else JogAction.Send(JogVector.Zero)
             jogBlocked || !owned -> JogAction.None
             !activeJog.isZero ->
-                if (desired.distanceTo(activeJog) < timing.reaimThreshold) JogAction.None
-                else JogAction.Send(JogVector.Zero) // brake first; the new vector follows at rest
+                if (needsReaim(desired, timing.reaimThreshold)) {
+                    JogAction.Send(JogVector.Zero) // brake first; the new vector follows at rest
+                } else {
+                    JogAction.None
+                }
             nowMs - desiredSince < timing.jogSettleMs && nowMs - engagedAt < timing.jogSettleMaxMs -> JogAction.None
             device.moving || device.jogging -> JogAction.WaitIdle
             else -> JogAction.Send(desired)
         }
+    }
+
+    /**
+     * Small same-direction drift keeps the running jog (braking for it would stutter), but a new
+     * direction always re-aims, however slow: an axis reversing sign, or the drag leaving every running
+     * axis, must never keep renewing the old vector. The 50 ms tick can miss the zero a quick flick
+     * across the dead zone passes through, so this cannot rely on seeing a release in between.
+     */
+    private fun needsReaim(desired: JogVector, threshold: Double): Boolean {
+        val active = activeJog
+        val reversed = desired.pan * active.pan < 0.0 || desired.tilt * active.tilt < 0.0
+        val sharesAxis = (desired.pan != 0.0 && active.pan != 0.0) || (desired.tilt != 0.0 && active.tilt != 0.0)
+        return reversed || !sharesAxis || desired.distanceTo(active) >= threshold
     }
 
     fun needsRenewal(nowMs: Long, timing: SessionTiming): Boolean =

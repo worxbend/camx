@@ -1,5 +1,6 @@
 import com.android.build.api.dsl.Lint
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -23,6 +24,11 @@ kotlin {
     compilerOptions {
         allWarningsAsErrors.set(true)
     }
+
+    // Freeze the public API consumed by :androidApp: `check` fails on any change not recorded in shared/api/
+    // (run `./gradlew :shared:updateKotlinAbi` and review the dump diff for intended additive changes).
+    @OptIn(ExperimentalAbiValidation::class)
+    abiValidation()
 
     android {
         namespace = "dev.camx.remote.shared"

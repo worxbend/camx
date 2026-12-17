@@ -600,6 +600,54 @@ class RemoteUiModelTest {
     }
 
     @Test
+    fun firmwareStopStatesShowOneLatchBadgeAndTheRemainingRecoveryStep() {
+        // Firmware stop() reports fault "stopped"; disarm keeps the latch and only reference clears it.
+        fun model(armed: Boolean, referenced: Boolean, fault: String = "stopped") = toRemoteUiModel(
+            sampleDevice,
+            SessionState(
+                link = Link.Online,
+                device = deviceState(armed = armed, referenced = referenced, stopped = true, fault = fault),
+                owned = false,
+            ),
+        )
+
+        val armedStop = model(armed = true, referenced = true)
+        assertEquals(
+            listOf(
+                StatusBadge("Armed", Tone.Good),
+                StatusBadge("Referenced", Tone.Good),
+                StatusBadge("STOP latched", Tone.Bad),
+            ),
+            armedStop.statusRow.badges,
+        )
+        assertEquals("STOP latched.\nDisarm, then set the reference.", armedStop.jogPad.jogHint)
+        assertTrue(armedStop.controls.canDisarm)
+
+        // STOP while released at rest keeps the reference, but Arm must stay unavailable until reference.
+        val releasedAtRest = model(armed = false, referenced = true)
+        assertEquals("STOP latched.\nSet the reference to clear it.", releasedAtRest.jogPad.jogHint)
+        assertFalse(releasedAtRest.controls.canArm, "firmware rejects arm while STOP is latched")
+        assertFalse(releasedAtRest.controls.canDisarm)
+        assertTrue(releasedAtRest.controls.canReference)
+        assertFalse(StatusBadge("Fault: stopped", Tone.Bad) in releasedAtRest.statusRow.badges)
+
+        // STOP, then Disarm: released, reference lost, still latched.
+        val disarmedAfterStop = model(armed = false, referenced = false)
+        assertEquals("STOP latched.\nSet the reference to clear it.", disarmedAfterStop.jogPad.jogHint)
+        assertFalse(disarmedAfterStop.controls.canDisarm)
+        assertTrue(disarmedAfterStop.controls.canReference)
+
+        assertEquals(
+            "Timing fault: position lost.\nDisarm, turn the head to a known pose,\nthen set the reference.",
+            model(armed = true, referenced = false, fault = "timing_fault").jogPad.jogHint,
+        )
+        assertEquals(
+            "Timing fault: position lost.\nTurn the head to a known pose,\nthen set the reference.",
+            model(armed = false, referenced = false, fault = "timing_fault").jogPad.jogHint,
+        )
+    }
+
+    @Test
     fun faultBadgesCoverEveryFirmwareCode() {
         val faultSamples = listOf(
             FirmwareCode.Busy to "Fault: busy",

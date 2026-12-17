@@ -228,6 +228,77 @@ class SessionTest {
         assertTrue(session.state.value.jogActive)
     }
 
+    /** Arms, runs [from] until active, then jumps straight to [to] (a flick across the dead zone between ticks). */
+    private suspend fun TestScope.jogThenSwitch(camera: FakeCamera, from: JogVector, to: JogVector): CamxSession {
+        val session = armed(camera)
+        session.setJog(from)
+        advanceTimeBy(200)
+        assertTrue(session.state.value.jogActive)
+        camera.log.clear()
+        session.setJog(to)
+        return session
+    }
+
+    @Test
+    fun slowPanReversalBelowReaimThresholdStillBrakesAndReaims() = runTest {
+        val camera = FakeCamera()
+        // Chebyshev distance 0.4 < reaimThreshold 0.5, yet the direction is opposite.
+        val session = jogThenSwitch(camera, JogVector(0.2, 0.0), JogVector(-0.2, 0.0))
+        advanceTimeBy(300)
+        assertFalse(session.state.value.jogActive)
+        val first = camera.commands("jog").first()
+        assertEquals("0.0", first.requireString("pan"), "reversal must brake first: $first")
+        assertTrue(camera.commands("jog").none { it.requireString("pan") == "0.2" }, "old direction renewed")
+        camera.moving = false
+        advanceTimeBy(300)
+        assertTrue(camera.commands("jog").any { it.requireString("pan") == "-0.2" })
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun slowTiltReversalBelowReaimThresholdStillBrakesAndReaims() = runTest {
+        val camera = FakeCamera()
+        val session = jogThenSwitch(camera, JogVector(0.05, -0.15), JogVector(0.05, 0.15))
+        advanceTimeBy(300)
+        val first = camera.commands("jog").first()
+        assertEquals("0.0", first.requireString("tilt"), "reversal must brake first: $first")
+        assertTrue(camera.commands("jog").none { it.requireString("tilt") == "-0.15" }, "old direction renewed")
+        camera.moving = false
+        advanceTimeBy(300)
+        assertTrue(camera.commands("jog").any { it.requireString("tilt") == "0.15" })
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun slowSwitchToThePerpendicularAxisBrakesAndReaims() = runTest {
+        val camera = FakeCamera()
+        // Pan-only to tilt-only at 0.4: distance 0.4 < 0.5, but no shared axis remains.
+        val session = jogThenSwitch(camera, JogVector(0.4, 0.0), JogVector(0.0, 0.4))
+        advanceTimeBy(300)
+        val first = camera.commands("jog").first()
+        assertEquals("0.0", first.requireString("pan"), "axis switch must brake first: $first")
+        assertTrue(camera.commands("jog").none { it.requireString("pan") == "0.4" }, "old axis renewed")
+        camera.moving = false
+        advanceTimeBy(300)
+        assertTrue(
+            camera.commands("jog").any { it.requireString("pan") == "0.0" && it.requireString("tilt") == "0.4" },
+        )
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun smallDiagonalDriftSharingTheRunningAxisKeepsTheJog() = runTest {
+        val camera = FakeCamera()
+        // Same-sign drift onto a diagonal keeps pan in common and stays under the speed threshold.
+        jogThenSwitch(camera, JogVector(0.4, 0.0), JogVector(0.25, 0.25))
+        advanceTimeBy(1_000)
+        val jogs = camera.commands("jog")
+        assertTrue(
+            jogs.isNotEmpty() && jogs.all { it.requireString("pan") == "0.4" && it.requireString("tilt") == "0.0" },
+            "no brake, no restart: $jogs",
+        )
+    }
+
     @Test
     fun nonLapsed409JogBlocksUntilFingerReleaseAndRecovers() = runTest {
         val camera = FakeCamera()
@@ -585,6 +656,74 @@ class SessionTest {
 
         advanceTimeBy(60)
         assertEquals("GET", camera.ops.firstOrNull(), "unconfirmed STOP must trigger state refresh")
+    }
+
+    @Test
+    fun unconfirmedStopNoticeSurvivesTheLinkGoingOffline() = runTest {
+        val camera = FakeCamera()
+        var reachable = true
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = if (reachable) camera.readState() else Reply.Timeout
+            override suspend fun command(body: String): Reply = if (reachable) camera.command(body) else Reply.Timeout
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        val notices = mutableListOf<Notice>()
+        backgroundScope.launch { session.notices.collect { notices += it } }
+        runCurrent()
+
+        reachable = false // Wi-Fi drops; the user presses STOP
+        session.stopAndAwait()
+        advanceTimeBy(200) // the follow-up GET fails and the link goes offline
+
+        assertEquals(Link.Offline, session.state.value.link)
+        assertEquals(MSG_STOP_UNCONFIRMED, session.state.value.notice?.text)
+        assertEquals(MSG_STOP_UNCONFIRMED, notices.last().text, "notices: $notices")
+        assertTrue(notices.none { it.text == MSG_OFFLINE }, "offline advice must not replace the STOP warning")
+        assertTrue(session.needsEmergencyStop())
+
+        reachable = true // STOP pressed again and confirmed: ordinary offline advice is back afterwards
+        session.stopAndAwait()
+        reachable = false
+        advanceTimeBy(1_000)
+        assertEquals(MSG_OFFLINE, notices.last().text, "notices: $notices")
+    }
+
+    @Test
+    fun commandRightAfterStopReReadsStateInsteadOfUsingThePreStopEpoch() = runTest {
+        val camera = FakeCamera()
+        val releaseStopReply = CompletableDeferred<Unit>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                val reply = camera.command(body)
+                // The camera applied STOP (new epoch) but its reply is still on the way.
+                if (Command.Stop.encode(null, null) == body) releaseStopReply.await()
+                return reply
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        val notices = mutableListOf<Notice>()
+        backgroundScope.launch { session.notices.collect { notices += it } }
+        runCurrent()
+
+        session.stop()
+        runCurrent()
+        assertTrue(camera.stopped)
+
+        assertTrue(session.send(Command.Disarm), "Disarm right after STOP must use the post-STOP epoch")
+        assertFalse(camera.armed)
+        assertTrue(notices.none { it.text == friendlyResult(FirmwareCode.Stale) }, "notices: $notices")
+
+        releaseStopReply.complete(Unit)
+        runCurrent()
+        assertEquals(false, session.state.value.device?.armed, "late STOP reply must not clobber the newer state")
+        assertEquals(true, session.state.value.device?.stopped)
     }
 
     @Test
@@ -1875,17 +2014,20 @@ class SessionTest {
         assertFalse(gateFirstStop)
         assertTrue(session.needsEmergencyStop())
 
-        // Foreground restart overtakes the in-flight STOP while reads fail.
+        // Foreground restart overtakes the in-flight STOP while reads fail. With the hazardous STOP still
+        // unconfirmed, going offline repeats the STOP warning instead of generic Wi-Fi advice.
         failReads = true
         session.start()
         runCurrent()
         assertTrue(session.needsEmergencyStop())
+        val noticeBeforeStaleStopReply = session.state.value.notice
+        assertEquals(MSG_STOP_UNCONFIRMED, noticeBeforeStaleStopReply?.text)
 
         // Overtaken STOP fails: must keep stopPending latched without emitting stale STOP notice.
         stopGate.complete(Reply.Timeout)
         runCurrent()
         assertTrue(session.needsEmergencyStop(), "overtaken STOP failure must keep stopPending latched")
-        assertEquals(MSG_OFFLINE, session.state.value.notice?.text)
+        assertEquals(noticeBeforeStaleStopReply, session.state.value.notice, "overtaken STOP must not notify")
 
         // Subsequent disconnect/background must still send emergency STOP.
         camera.log.clear()

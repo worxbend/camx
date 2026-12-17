@@ -26,15 +26,21 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.SocketException
 import java.net.SocketTimeoutException
 
 private const val SOCKET_SO_TIMEOUT_MS = 1_000
 
-/** OkHttp must not silently retry a POST on a broken connection: mutations are never retried. */
+/**
+ * OkHttp must not silently retry a POST on a broken connection: mutations are never retried.
+ * The camera is always a direct LAN peer, so the system/Wi-Fi/VPN HTTP proxy is bypassed: a proxy would
+ * receive the Bearer token in cleartext and could not reach a private camera address anyway.
+ */
 fun camxHttpClient(): HttpClient = HttpClient(OkHttp) {
     camxDefaults()
     engine {
+        proxy = Proxy.NO_PROXY
         config {
             retryOnConnectionFailure(false)
         }

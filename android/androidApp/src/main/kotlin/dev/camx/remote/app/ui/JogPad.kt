@@ -302,7 +302,8 @@ private fun JogPadDisabledHint(
         style = MaterialTheme.typography.labelMedium,
         color = scheme.onSurface,
         textAlign = TextAlign.Center,
-        maxLines = 3,
+        // No line cap: recovery hints carry their own line breaks and must not lose their last step when a
+        // narrow landscape pad or large font wraps them; the pad's height still bounds the text.
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .padding(horizontal = 20.dp, vertical = 12.dp)

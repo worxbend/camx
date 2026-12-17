@@ -129,8 +129,12 @@ class FakeCamera(
         presets = presets.toList(),
     )
 
+    // Mirrors firmware controller.hpp stop(): the latch reports fault "stopped", and interrupted motion
+    // invalidates the reference (the open-loop position is no longer trustworthy).
     private fun applyStop(): Reply = ok {
+        if (moving || jog != ZERO_JOG) referenced = false
         stopped = true
+        fault = "stopped"
         jog = ZERO_JOG
         moving = false
         rotate()

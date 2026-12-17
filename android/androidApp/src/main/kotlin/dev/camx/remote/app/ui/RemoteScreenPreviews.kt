@@ -147,6 +147,20 @@ private fun RemoteWideLandscapePreview() {
     )
 }
 
+@Preview(name = "Remote Wide Landscape Timing Fault", showBackground = true, widthDp = 780, heightDp = 360)
+@Composable
+private fun RemoteWideLandscapeTimingFaultPreview() {
+    // Smallest common landscape pad: the full three-line recovery hint must stay readable.
+    RemotePreviewHost(
+        darkTheme = false,
+        sessionState = SessionState(
+            link = Link.Online,
+            owned = false,
+            device = previewDeviceState(armed = true, referenced = false, stopped = true, fault = "timing_fault"),
+        ),
+    )
+}
+
 @Preview(name = "Remote Tall Wide Tablet", showBackground = true, widthDp = 840, heightDp = 760)
 @Composable
 private fun RemoteTallWideTabletPreview() {

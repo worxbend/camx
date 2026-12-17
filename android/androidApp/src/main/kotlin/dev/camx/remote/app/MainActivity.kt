@@ -1,10 +1,13 @@
 package dev.camx.remote.app
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -15,8 +18,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -54,6 +63,11 @@ internal fun CamxApp(viewModel: CamxViewModel) {
     val currentActiveDevice by viewModel.activeDevice.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Composed before the routes so its ON_START check runs before DiscoverScreen starts discovery.
+    if (isLocalNetworkPermissionRequired(Build.VERSION.SDK_INT)) {
+        LocalNetworkAccessEffect(onAccessChanged = viewModel::onLocalNetworkAccessChanged)
+    }
 
     LaunchedEffect(viewModel, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -152,6 +166,29 @@ private fun RemoteRoute(
         onAction = { action -> if (isActive) viewModel.onRemoteAction(action) },
         isActive = isActive,
     )
+}
+
+/**
+ * Reports ACCESS_LOCAL_NETWORK on every start (it may be granted from Settings meanwhile) and asks for
+ * it once per launch; the system stops showing the prompt after repeated denials.
+ */
+@Composable
+private fun LocalNetworkAccessEffect(onAccessChanged: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val latestOnAccessChanged by rememberUpdatedState(onAccessChanged)
+    var requested by rememberSaveable { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        latestOnAccessChanged(granted)
+    }
+    LifecycleStartEffect(context) {
+        val granted = context.hasLocalNetworkAccess()
+        latestOnAccessChanged(granted)
+        if (!granted && !requested) {
+            requested = true
+            launcher.launch(ACCESS_LOCAL_NETWORK_PERMISSION)
+        }
+        onStopOrDispose {}
+    }
 }
 
 @Composable

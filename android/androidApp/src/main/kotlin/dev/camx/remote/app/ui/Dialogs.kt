@@ -28,8 +28,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDataType
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.liveRegion
@@ -88,7 +90,12 @@ fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -
                     shape = MaterialTheme.shapes.large,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .semantics { if (showError) error(errorText) },
+                        .semantics {
+                            // KeyboardType.Password makes Compose offer the field to Autofill, whose save
+                            // prompt would sync the token to a cloud password manager; it stays on this phone.
+                            contentDataType = ContentDataType.None
+                            if (showError) error(errorText)
+                        },
                 )
             }
         },

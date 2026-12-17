@@ -1342,6 +1342,29 @@ class CamxViewModelTest {
     }
 
     @Test
+    fun localNetworkAccessGatesDiscoveryUntilGranted() {
+        val beacons = MutableSharedFlow<Datagram>()
+        runVmTest(beaconProvider = { beacons }) { harness ->
+            harness.vm.onLocalNetworkAccessChanged(granted = false)
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+            assertEquals(0, beacons.subscriptionCount.value, "no beacon socket without ACCESS_LOCAL_NETWORK")
+            assertEquals(MSG_LOCAL_NETWORK_BLOCKED, harness.vm.discoverUiState.value.discoveryError)
+
+            harness.vm.onLocalNetworkAccessChanged(granted = true)
+            runCurrent()
+            assertEquals(1, beacons.subscriptionCount.value, "grant resumes discovery for the visible Discover screen")
+            assertNull(harness.vm.discoverUiState.value.discoveryError)
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+            assertEquals(listOf("a1b2c3d4e5f6"), harness.vm.discoverUiState.value.devices.map { it.key })
+
+            harness.vm.onDiscoverAction(DiscoverAction.StopDiscovery)
+            runCurrent()
+        }
+    }
+
+    @Test
     fun onDiscoverActionDispatchesConnectForgetAndAddManualSafely() {
         val beacons = MutableSharedFlow<Datagram>()
         val transport = ScriptedTransport()
@@ -2471,6 +2494,7 @@ internal class ScriptedTransport : CamxTransport {
     var stopped = false
     var moving = false
     var jogging = false
+    var fault = "ok"
     var panDegrees = 0.0
     var tiltDegrees = 0.0
     var settingsDirty = false
@@ -2512,6 +2536,7 @@ internal class ScriptedTransport : CamxTransport {
         stopped = stopped,
         moving = moving,
         jogging = jogging,
+        fault = fault,
         settingsDirty = settingsDirty,
         motion = motion,
         axes = listOf(
@@ -2535,8 +2560,11 @@ internal class ScriptedTransport : CamxTransport {
         else -> reply(400, "invalid")
     }
 
+    // Mirrors firmware controller.hpp stop(): fault "stopped", and interrupted motion loses the reference.
     private fun applyStop(): Reply = ok {
+        if (moving || jogging) referenced = false
         stopped = true
+        fault = "stopped"
         jogging = false
         jogVector = ZERO_JOG
         moving = false
@@ -2555,6 +2583,7 @@ internal class ScriptedTransport : CamxTransport {
             tiltDegrees = tilt
             referenced = true
             stopped = false
+            fault = "ok"
             rotate()
         }
     }

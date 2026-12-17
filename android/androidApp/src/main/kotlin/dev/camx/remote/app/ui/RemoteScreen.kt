@@ -277,8 +277,12 @@ internal fun RemoteContent(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = ScaffoldDefaults.contentWindowInsets.union(WindowInsets.displayCutout),
         snackbarHost = {
-            snackbarHostState?.let { hostState ->
-                SnackbarHost(hostState)
+            // Wide layouts have no bottom bar to lift the snackbar above, so WideRemoteBody hosts it over the
+            // controls pane: a snackbar here would cover (and swallow taps on) the left pane's STOP button.
+            if (!isWideLayout) {
+                snackbarHostState?.let { hostState ->
+                    SnackbarHost(hostState)
+                }
             }
         },
         topBar = {
@@ -305,6 +309,7 @@ internal fun RemoteContent(
             WideRemoteBody(
                 uiModel = uiModel,
                 layout = layout,
+                snackbarHostState = snackbarHostState,
                 onAction = onAction,
                 modifier = Modifier
                     .fillMaxSize()
@@ -361,6 +366,7 @@ private fun CompactRemoteBody(
 private fun WideRemoteBody(
     uiModel: RemoteUiModel,
     layout: RemoteLayoutSpec,
+    snackbarHostState: SnackbarHostState?,
     onAction: (RemoteContentAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -397,19 +403,27 @@ private fun WideRemoteBody(
                 modifier = Modifier.padding(bottom = 4.dp),
             )
         }
-        Column(
+        Box(
             modifier = Modifier
                 .weight(RIGHT_PANE_WIDTH_WEIGHT)
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .fillMaxHeight(),
         ) {
-            RemoteControlPanels(
-                uiModel = uiModel,
-                layout = layout,
-                onAction = onAction,
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                RemoteControlPanels(
+                    uiModel = uiModel,
+                    layout = layout,
+                    onAction = onAction,
+                )
+            }
+            snackbarHostState?.let { hostState ->
+                SnackbarHost(hostState, Modifier.align(Alignment.BottomCenter))
+            }
         }
     }
 }

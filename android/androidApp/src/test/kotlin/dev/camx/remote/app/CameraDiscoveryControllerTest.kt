@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -306,6 +307,93 @@ class CameraDiscoveryControllerTest {
                 "freshnessJob must stop ticking once discovery fails and no non-manual cameras remain",
             )
         }
+    }
+
+    /** One beacon per collection, then holds the "socket" open; counts opens and live collectors. */
+    private class CountingBeaconSource(private val beacon: Datagram) {
+        var opened = 0
+            private set
+        var live = 0
+            private set
+
+        fun flow(): Flow<Datagram> = flow {
+            opened++
+            live++
+            try {
+                emit(beacon)
+                awaitCancellation()
+            } finally {
+                live--
+            }
+        }
+    }
+
+    @Test
+    fun blockedLocalNetworkKeepsDiscoveryPausedWithReasonUntilGranted() {
+        val source = CountingBeaconSource(sampleBeacon(cameraId(1), "cam-1", cameraHost(1)))
+        runDiscoveryTest(beaconFlowProvider = source::flow) { controller ->
+            controller.setLocalNetworkAccess(granted = false)
+            controller.start()
+            runCurrent()
+            assertEquals(0, source.opened, "no UDP socket while ACCESS_LOCAL_NETWORK is denied")
+            assertEquals(MSG_LOCAL_NETWORK_BLOCKED, controller.uiState.value.discoveryError)
+
+            controller.setLocalNetworkAccess(granted = true)
+            runCurrent()
+            assertEquals(1, source.opened, "a grant resumes the pending discovery request")
+            assertNull(controller.uiState.value.discoveryError)
+            assertEquals(listOf(cameraId(1)), controller.uiState.value.devices.map { it.key })
+
+            controller.setLocalNetworkAccess(granted = true)
+            runCurrent()
+            assertEquals(1, source.opened, "repeated grant reports must not restart discovery")
+        }
+    }
+
+    @Test
+    fun revokingLocalNetworkStopsRunningDiscoveryAndKeepsListedCamerasExpiring() {
+        val source = CountingBeaconSource(sampleBeacon(cameraId(2), "cam-2", cameraHost(2)))
+        runDiscoveryTest(beaconFlowProvider = source::flow) { controller ->
+            controller.start()
+            runCurrent()
+            assertEquals(1, source.live)
+
+            controller.setLocalNetworkAccess(granted = false)
+            runCurrent()
+            assertEquals(0, source.live, "blocking must cancel the beacon collector")
+            assertEquals(MSG_LOCAL_NETWORK_BLOCKED, controller.uiState.value.discoveryError)
+
+            advanceTimeBy(BEACON_EXPIRY_MS + 1_000L)
+            runCurrent()
+            assertTrue(controller.uiState.value.devices.isEmpty(), "freshness loop still expires stale cameras")
+        }
+    }
+
+    @Test
+    fun grantWithoutPendingRequestOnlyClearsTheReason() {
+        val source = CountingBeaconSource(sampleBeacon(cameraId(3), "cam-3", cameraHost(3)))
+        runDiscoveryTest(beaconFlowProvider = source::flow) { controller ->
+            controller.start()
+            controller.stop()
+            controller.setLocalNetworkAccess(granted = false)
+            controller.setLocalNetworkAccess(granted = true)
+            runCurrent()
+            assertEquals(0, source.opened, "Discover screen is not showing, so nothing restarts")
+            assertNull(controller.uiState.value.discoveryError)
+        }
+    }
+
+    @Test
+    fun localNetworkPermissionIsOnlyRequiredFromApi37AndIsDeclared() {
+        assertFalse(isLocalNetworkPermissionRequired(LOCAL_NETWORK_PERMISSION_MIN_SDK - 1))
+        assertTrue(isLocalNetworkPermissionRequired(LOCAL_NETWORK_PERMISSION_MIN_SDK))
+        assertEquals("android.permission.ACCESS_LOCAL_NETWORK", ACCESS_LOCAL_NETWORK_PERMISSION)
+        // Unit tests run from the module directory; a runtime request for an undeclared permission is denied.
+        val manifest = java.io.File("src/main/AndroidManifest.xml").readText()
+        assertTrue(
+            "<uses-permission android:name=\"$ACCESS_LOCAL_NETWORK_PERMISSION\" />" in manifest,
+            "manifest must declare $ACCESS_LOCAL_NETWORK_PERMISSION",
+        )
     }
 
     private class InMemorySavedCameraRepository(

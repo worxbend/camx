@@ -46,6 +46,10 @@ internal class CameraDiscoveryController(
     private val freshnessJob = SingleFlightJob()
     private val savedCamerasJob = SingleFlightJob()
 
+    // Confined to parentScope's dispatcher (Main), like the SingleFlightJob slots above.
+    private var discoveryRequested = false
+    private var localNetworkBlocked = false
+
     val uiState: StateFlow<DiscoverUiState> = combine(
         registry.devices,
         _discoveryError,
@@ -75,8 +79,10 @@ internal class CameraDiscoveryController(
     }
 
     fun start() {
+        discoveryRequested = true
         ensureSavedCamerasObserved()
-        if (discoveryJob.isActive) return
+        // While blocked, keep showing why; setLocalNetworkAccess(true) resumes the pending request.
+        if (localNetworkBlocked || discoveryJob.isActive) return
         _discoveryError.value = null
         discoveryJob.launchIfIdle(parentScope) {
             try {
@@ -99,8 +105,27 @@ internal class CameraDiscoveryController(
     }
 
     fun stop() {
+        discoveryRequested = false
         discoveryJob.cancel()
         freshnessJob.cancel()
+    }
+
+    /**
+     * Android 17+ blocks LAN sockets for apps targeting API 37 until ACCESS_LOCAL_NETWORK is granted.
+     * While blocked, discovery stays paused with an explanation instead of failing silently; a later
+     * grant resumes discovery if the Discover screen still wants it.
+     */
+    fun setLocalNetworkAccess(granted: Boolean) {
+        if (localNetworkBlocked == !granted) return
+        localNetworkBlocked = !granted
+        if (granted) {
+            _discoveryError.value = null
+            if (discoveryRequested) start()
+        } else {
+            // The freshness loop keeps running so already listed cameras still fade and expire.
+            discoveryJob.cancel()
+            _discoveryError.value = MSG_LOCAL_NETWORK_BLOCKED
+        }
     }
 
     fun findDevice(deviceKey: String): FoundDevice? =
