@@ -337,11 +337,15 @@ class CameraDiscoveryControllerTest {
             runCurrent()
             assertEquals(0, source.opened, "no UDP socket while ACCESS_LOCAL_NETWORK is denied")
             assertEquals(MSG_LOCAL_NETWORK_BLOCKED, controller.uiState.value.discoveryError)
+            assertTrue(controller.uiState.value.localNetworkBlocked)
+            assertTrue(controller.isLocalNetworkBlocked)
 
             controller.setLocalNetworkAccess(granted = true)
             runCurrent()
             assertEquals(1, source.opened, "a grant resumes the pending discovery request")
             assertNull(controller.uiState.value.discoveryError)
+            assertFalse(controller.uiState.value.localNetworkBlocked)
+            assertFalse(controller.isLocalNetworkBlocked)
             assertEquals(listOf(cameraId(1)), controller.uiState.value.devices.map { it.key })
 
             controller.setLocalNetworkAccess(granted = true)

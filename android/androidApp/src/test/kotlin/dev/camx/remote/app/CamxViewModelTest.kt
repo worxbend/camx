@@ -1365,6 +1365,49 @@ class CamxViewModelTest {
     }
 
     @Test
+    fun connectingWhileLocalNetworkIsBlockedExplainsWhyInsteadOfTimingOut() {
+        val openedWith = mutableListOf<Pair<String, String>>()
+        val manual = FoundDevice.manual("192.168.1.50", 80)
+        runVmTest(
+            initialTokens = mapOf(manual.tokenKey to "saved-token"),
+            transportFactory = { device, token ->
+                openedWith += device.host to token
+                ScriptedTransport()
+            },
+        ) { harness ->
+            val messages = mutableListOf<String>()
+            backgroundScope.launch {
+                harness.vm.effects.collect { effect ->
+                    if (effect is CamxUiEffect.ShowMessage) messages += effect.text
+                }
+            }
+            harness.vm.onLocalNetworkAccessChanged(granted = false)
+            runCurrent()
+            assertTrue(harness.vm.discoverUiState.value.localNetworkBlocked)
+
+            harness.vm.onDiscoverAction(DiscoverAction.AddManual("192.168.1.50", 80))
+            runCurrent()
+            assertEquals(listOf(MSG_LOCAL_NETWORK_BLOCKED), messages)
+            assertEquals(emptyList(), openedWith, "no session that could only time out as offline")
+            assertNull(harness.vm.activeDevice.value)
+            assertEquals(listOf("192.168.1.50" to 80), harness.saved.addresses.value, "the camera is still saved")
+
+            // A token typed while blocked is kept for later, but no session starts.
+            messages.clear()
+            harness.vm.submitToken(FoundDevice.manual("192.168.1.51", 80), "typed-token")
+            runCurrent()
+            assertEquals(listOf(MSG_LOCAL_NETWORK_BLOCKED), messages)
+            assertEquals(emptyList(), openedWith)
+            assertEquals("typed-token", harness.tokens.tokens[FoundDevice.manual("192.168.1.51", 80).tokenKey])
+
+            harness.vm.onLocalNetworkAccessChanged(granted = true)
+            harness.vm.connect(manual)
+            runCurrent()
+            assertEquals(listOf("192.168.1.50" to "saved-token"), openedWith)
+        }
+    }
+
+    @Test
     fun onDiscoverActionDispatchesConnectForgetAndAddManualSafely() {
         val beacons = MutableSharedFlow<Datagram>()
         val transport = ScriptedTransport()
@@ -1999,18 +2042,59 @@ class CamxViewModelTest {
             assertEquals(emptyList(), openedWith, "the saved token must not be sent to an unconfirmed address")
             assertEquals("192.168.1.66", harness.vm.tokenRequest.value?.host)
             assertNull(harness.vm.activeDevice.value)
+        }
+    }
 
-            // Entering a token for the new address binds it there, keeps the trusted address's binding, and
-            // drops the legacy id-only entry (pre-binding format).
-            harness.tokens.tokens["a1b2c3d4e5f6"] = "legacy-token"
-            val prompted = assertNotNull(harness.vm.tokenRequest.value)
-            harness.vm.submitToken(prompted, "new-token")
+    @Test
+    fun reEnteringATokenAtANewAddressRevokesTheCamerasOldAddress() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val openedWith = mutableListOf<Pair<String, String>>()
+        val oldLease = FoundDevice("a1b2c3d4e5f6", "cam-studio", "192.168.1.40", 80, "camx-mini-1.3.0", 0L)
+        val otherCamera = FoundDevice("0123456789ab", "cam-desk", "192.168.1.50", 80, "camx-mini-1.3.0", 0L)
+        val manual = FoundDevice.manual("192.168.1.60", 8080)
+        runVmTest(
+            initialTokens = mapOf(
+                oldLease.tokenKey to "token-at-old-lease",
+                "a1b2c3d4e5f6" to "legacy-token",
+                otherCamera.tokenKey to "other-token",
+                manual.tokenKey to "manual-token",
+            ),
+            beaconProvider = { beacons },
+            transportFactory = { device, token ->
+                openedWith += device.host to token
+                ScriptedTransport()
+            },
+        ) { harness ->
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
             runCurrent()
-            assertEquals(listOf("192.168.1.66" to "new-token"), openedWith)
+            // The camera's DHCP lease changed: the user confirms the new address by entering the token there.
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.41"))
+            runCurrent()
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+            harness.vm.submitToken(assertNotNull(harness.vm.tokenRequest.value), "token-at-new-lease")
+            runCurrent()
             assertEquals(
-                mapOf(trusted.tokenKey to "saved-token", "a1b2c3d4e5f6@192.168.1.66:80" to "new-token"),
+                mapOf(
+                    "a1b2c3d4e5f6@192.168.1.41:80" to "token-at-new-lease",
+                    otherCamera.tokenKey to "other-token",
+                    manual.tokenKey to "manual-token",
+                ),
                 harness.tokens.tokens.toMap(),
+                "only the newly confirmed address stays trusted for this camera",
             )
+            harness.vm.disconnect()
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery) // back on the Discover screen
+            runCurrent()
+            openedWith.clear()
+
+            // Whoever takes over the old lease and claims the id gets a prompt, not the token.
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+            assertEquals(emptyList(), openedWith)
+            assertEquals("192.168.1.40", harness.vm.tokenRequest.value?.host)
         }
     }
 
@@ -2350,35 +2434,44 @@ private class FakeTokenRepository(
     var onPut: (() -> Unit)? = null
     var onRemove: (() -> Unit)? = null
 
-    override suspend fun get(deviceKey: String): String? {
+    override suspend fun get(tokenKey: String): String? {
         failNextGet?.let {
             failNextGet = null
             throw it
         }
-        deferredGet.remove(deviceKey)?.let { return it.await() }
+        deferredGet.remove(tokenKey)?.let { return it.await() }
         onGet?.invoke()
-        return tokens[deviceKey]
+        return tokens[tokenKey]
     }
 
-    override suspend fun put(deviceKey: String, token: String) {
+    override suspend fun put(tokenKey: String, token: String) {
         failNextPut?.let {
             failNextPut = null
             throw it
         }
-        deferredPut.remove(deviceKey)?.let { gate ->
+        deferredPut.remove(tokenKey)?.let { gate ->
             withContext(NonCancellable) { gate.await() }
         }
         onPut?.invoke()
-        tokens[deviceKey] = token
+        tokens[tokenKey] = token
     }
 
-    override suspend fun remove(deviceKey: String) {
+    override suspend fun remove(tokenKey: String) {
         failNextRemove?.let {
             failNextRemove = null
             throw it
         }
         onRemove?.invoke()
-        tokens.remove(deviceKey)
+        tokens.remove(tokenKey)
+    }
+
+    override suspend fun removeAllForDevice(deviceId: String) {
+        failNextRemove?.let {
+            failNextRemove = null
+            throw it
+        }
+        onRemove?.invoke()
+        tokens.keys.removeAll { it == deviceId || it.startsWith("$deviceId@") }
     }
 }
 

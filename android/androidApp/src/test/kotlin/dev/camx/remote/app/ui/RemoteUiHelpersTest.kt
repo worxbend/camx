@@ -284,7 +284,7 @@ class RemoteUiHelpersTest {
             ),
             resolveRemoteLayout(widthDp = 320.dp, heightDp = 800.dp, fontScale = 1.0f),
         )
-        // 340dp phone: 300dp panel -> 4 preset columns, but controls still wrap until 320dp panel width.
+        // 340dp phone: 300dp panel -> 2 preset columns (4 need a 316dp panel); controls wrap below a 320dp panel.
         assertEquals(
             RemoteLayoutSpec(
                 isWide = false,
@@ -395,7 +395,8 @@ class RemoteUiHelpersTest {
             resolveRemoteLayout(widthDp = 640.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
         )
 
-        // 680dp two-pane: 341dp at 0dp insets (4 cols, single row) vs 301.4dp at 72dp insets (4 cols, wrapped controls).
+        // 680dp two-pane: 341dp at 0dp insets (4 cols, single row)
+        // vs 301.4dp at 72dp insets (2 cols, wrapped controls).
         assertEquals(
             RemoteLayoutSpec(
                 isWide = true,

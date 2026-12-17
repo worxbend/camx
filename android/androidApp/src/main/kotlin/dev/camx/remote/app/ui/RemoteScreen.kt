@@ -398,7 +398,19 @@ private fun WideRemoteBody(
                     onJog = { onAction(RemoteAction.Jog(it)) },
                     onNudge = { onAction(RemoteAction.Nudge(it)) },
                     modifier = Modifier.sizeIn(maxWidth = MAX_JOG_PAD_SIZE, maxHeight = MAX_JOG_PAD_SIZE),
+                    showDisabledHint = false,
                 )
+                // A landscape phone pad is height-bound (about 160 dp), which clipped the recovery steps at larger
+                // fonts; the hint takes the pane's width instead. The pad's state description still reads it out.
+                if (!uiModel.jogPad.canJog && uiModel.jogPad.jogHint.isNotEmpty()) {
+                    JogPadDisabledHint(
+                        hint = uiModel.jogPad.jogHint,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .widthIn(max = MAX_JOG_PAD_SIZE)
+                            .clearAndSetSemantics {},
+                    )
+                }
             }
             StopButton(
                 onStop = { onAction(RemoteAction.Stop) },

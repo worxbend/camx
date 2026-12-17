@@ -764,29 +764,70 @@ class SessionTest {
 
     @Test
     fun lostStopReplyAfterAReadAlreadyShowsTheLatchRaisesNoFalseAlarm() = runTest {
-        val outcome = runStopWithLostReply(stopReachesCamera = true)
+        for (lostReply in listOf(Reply.Timeout, Reply.Failed("Connection reset", FailureKind.Network))) {
+            val outcome = runStopWithLostReply(stopReachesCamera = true, lostReply = lostReply)
+
+            assertTrue(outcome.notices.none { it.text == MSG_STOP_UNCONFIRMED }, "$lostReply: ${outcome.notices}")
+            assertFalse(outcome.session.needsEmergencyStop(), "$lostReply: the latch was observed")
+            assertEquals(true, outcome.session.state.value.device?.stopped)
+        }
+    }
+
+    @Test
+    fun observedLatchStaysConfirmedWhenALaterReadFailsBeforeTheLostStopReply() = runTest {
+        val outcome = runStopWithLostReply(stopReachesCamera = true, failReadsAfterLatch = true)
 
         assertTrue(outcome.notices.none { it.text == MSG_STOP_UNCONFIRMED }, "notices: ${outcome.notices}")
-        assertFalse(outcome.session.needsEmergencyStop(), "the latch was observed; nothing is left to stop")
-        assertEquals(true, outcome.session.state.value.device?.stopped)
+        assertFalse(outcome.session.needsEmergencyStop(), "an offline blip must not un-confirm a seen latch")
     }
 
     @Test
     fun lostStopReplyWithoutAnObservedLatchStillWarns() = runTest {
-        val outcome = runStopWithLostReply(stopReachesCamera = false)
+        for (lostReply in listOf(Reply.Timeout, Reply.Failed("Connection reset", FailureKind.Network))) {
+            val outcome = runStopWithLostReply(stopReachesCamera = false, lostReply = lostReply)
 
-        assertEquals(MSG_STOP_UNCONFIRMED, outcome.notices.lastOrNull()?.text, "notices: ${outcome.notices}")
-        assertTrue(outcome.session.needsEmergencyStop(), "an unconfirmed STOP must stay pending")
+            assertEquals(MSG_STOP_UNCONFIRMED, outcome.notices.lastOrNull()?.text, "$lostReply: ${outcome.notices}")
+            assertTrue(outcome.session.needsEmergencyStop(), "$lostReply: an unconfirmed STOP must stay pending")
+        }
+    }
+
+    @Test
+    fun lostStopReplyWithOnlyALatchSeenBeforeThisStopStillWarns() = runTest {
+        // This phone last saw the camera latched; meanwhile another controller referenced, armed and moved it.
+        val camera = FakeCamera()
+        val session = armed(camera)
+        session.stop()
+        runCurrent()
+        assertEquals(true, session.state.value.device?.stopped)
+        val notices = mutableListOf<Notice>()
+        backgroundScope.launch { session.notices.collect { notices += it } }
+        runCurrent()
+
+        camera.scripted += Reply.Timeout // no read happens between this STOP and its lost reply
+        session.stop()
+        runCurrent()
+
+        assertEquals(MSG_STOP_UNCONFIRMED, notices.lastOrNull()?.text, "notices: $notices")
     }
 
     private class LostStopOutcome(val session: CamxSession, val notices: List<Notice>)
 
-    /** Arms, jogs, presses STOP, lets the loop read state while the STOP reply is in flight, then loses that reply. */
-    private suspend fun TestScope.runStopWithLostReply(stopReachesCamera: Boolean): LostStopOutcome {
+    /**
+     * Arms, jogs, presses STOP, lets the loop read state while the STOP reply is in flight (optionally failing every
+     * read after that one, past a poll), then loses the STOP reply as [lostReply].
+     */
+    private suspend fun TestScope.runStopWithLostReply(
+        stopReachesCamera: Boolean,
+        lostReply: Reply = Reply.Timeout,
+        failReadsAfterLatch: Boolean = false,
+    ): LostStopOutcome {
         val camera = FakeCamera()
         val stopReply = CompletableDeferred<Reply>()
+        var failReads = false
         val transport = object : CamxTransport {
-            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun readState(): Reply =
+                if (failReads) Reply.Failed("Offline", FailureKind.Network) else camera.readState()
+
             override suspend fun command(body: String): Reply {
                 if (body != Command.Stop.encode(null, null)) return camera.command(body)
                 if (stopReachesCamera) camera.command(body)
@@ -806,8 +847,15 @@ class SessionTest {
 
         session.setJog(JogVector.Zero)
         session.stop()
-        advanceTimeBy(SessionTiming().tickMs * 2) // the loop re-reads state while the STOP reply is in flight
-        stopReply.complete(Reply.Timeout)
+        val timing = SessionTiming()
+        advanceTimeBy(timing.tickMs * 2) // the loop re-reads state while the STOP reply is in flight
+        if (failReadsAfterLatch) {
+            assertEquals(true, session.state.value.device?.stopped, "the first post-STOP read saw the latch")
+            failReads = true
+            advanceTimeBy(timing.pollMs + timing.tickMs * 2) // the next poll fails: the link goes offline
+            assertEquals(Link.Offline, session.state.value.link)
+        }
+        stopReply.complete(lostReply)
         runCurrent()
         return LostStopOutcome(session, notices)
     }

@@ -227,6 +227,7 @@ class CamxViewModel internal constructor(
     }
 
     internal fun connect(device: FoundDevice) {
+        if (refuseWhileLocalNetworkBlocked()) return
         launchConnect(device) {
             val token = storageMutex.withLock {
                 runStorageIo(MSG_READ_TOKEN_FAILED, fallback = null) {
@@ -260,8 +261,8 @@ class CamxViewModel internal constructor(
         launchConnect(device) {
             storageMutex.withLock {
                 runStorageIo(MSG_SAVE_TOKEN_FAILED, fallback = Unit) {
-                    // Drop the entry keyed by beacon id alone (before address binding); it is never read again.
-                    if (!device.isManual) tokenRepository.remove(device.key)
+                    // One trusted address per camera: drop its other address bindings and its id-only legacy entry.
+                    if (!device.isManual) tokenRepository.removeAllForDevice(device.key)
                     tokenRepository.put(device.tokenKey, token)
                 }
             }
@@ -302,8 +303,17 @@ class CamxViewModel internal constructor(
     }
 
     private fun open(device: FoundDevice, token: String) {
+        // A token submitted while blocked is still saved above; the session waits until access is allowed.
+        if (refuseWhileLocalNetworkBlocked()) return
         stopDiscovery()
         sessionController.open(device, token)
+    }
+
+    /** Without LAN access every request would just time out as "offline"; say what is actually wrong instead. */
+    private fun refuseWhileLocalNetworkBlocked(): Boolean {
+        if (!discoveryController.isLocalNetworkBlocked) return false
+        emitMessage(MSG_LOCAL_NETWORK_BLOCKED)
+        return true
     }
 
     private fun launchConnect(device: FoundDevice, block: suspend CoroutineScope.() -> Unit) {

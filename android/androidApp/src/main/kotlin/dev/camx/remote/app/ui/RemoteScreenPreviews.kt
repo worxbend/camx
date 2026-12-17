@@ -147,7 +147,15 @@ private fun RemoteWideLandscapePreview() {
     )
 }
 
-@Preview(name = "Remote Wide Landscape Timing Fault", showBackground = true, widthDp = 780, heightDp = 360)
+// Previews draw no system bars: 320 dp is a 360 dp landscape phone minus its status and gesture bars.
+@Preview(name = "Remote Wide Landscape Timing Fault", showBackground = true, widthDp = 780, heightDp = 320)
+@Preview(
+    name = "Remote Wide Landscape Timing Fault Large Font",
+    showBackground = true,
+    widthDp = 780,
+    heightDp = 320,
+    fontScale = 1.3f,
+)
 @Composable
 private fun RemoteWideLandscapeTimingFaultPreview() {
     // Smallest common landscape pad: the full three-line recovery hint must stay readable.

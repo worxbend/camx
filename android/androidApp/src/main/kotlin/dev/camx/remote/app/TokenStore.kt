@@ -19,19 +19,29 @@ private val Context.tokens by preferencesDataStore(
     corruptionHandler = resetOnCorruption,
 )
 
+private const val ADDRESS_SEPARATOR = '@'
+
 /**
  * Storage key for [this] camera's API token. Beacon ids are unauthenticated: anyone on the Wi-Fi can advertise
  * a saved camera's id from another address. A discovered camera's token is therefore bound to the address it
  * was entered for, so a beacon from a new address gets a token prompt naming that address instead of the saved
- * token. Manual cameras are keyed by their address already.
+ * token. Manual cameras are keyed by their address already (`ip:host:port`).
  */
 internal val FoundDevice.tokenKey: String
-    get() = if (isManual) key else "$key@$host:$port"
+    get() = if (isManual) key else "$key$ADDRESS_SEPARATOR$host:$port"
 
+/** All operations take a [tokenKey]; never pass a bare [FoundDevice.key], which a spoofed beacon can claim. */
 internal interface TokenRepository {
-    suspend fun get(deviceKey: String): String?
-    suspend fun put(deviceKey: String, token: String)
-    suspend fun remove(deviceKey: String)
+    suspend fun get(tokenKey: String): String?
+    suspend fun put(tokenKey: String, token: String)
+    suspend fun remove(tokenKey: String)
+
+    /**
+     * Removes every token of discovered camera [deviceId]: each address binding and the id-only entry from before
+     * address binding. A camera keeps one trusted address, because an address it used to have (an old DHCP lease)
+     * may now belong to someone else.
+     */
+    suspend fun removeAllForDevice(deviceId: String)
 }
 
 /**
@@ -48,8 +58,8 @@ internal class TokenStore internal constructor(
         cipher = AndroidKeyStoreTokenCipher(),
     )
 
-    override suspend fun get(deviceKey: String): String? {
-        val prefKey = key(deviceKey)
+    override suspend fun get(tokenKey: String): String? {
+        val prefKey = key(tokenKey)
         val stored = store.data.first()[prefKey] ?: return null
         return withContext(ioDispatcher) {
             val decrypted = cipher.decrypt(stored) as? DecryptResult.Decrypted
@@ -63,7 +73,7 @@ internal class TokenStore internal constructor(
         }
     }
 
-    override suspend fun put(deviceKey: String, token: String) {
+    override suspend fun put(tokenKey: String, token: String) {
         require(isValidApiToken(token)) { "Invalid API token" }
         val encrypted = withContext(ioDispatcher) {
             catchingKeyStoreError(
@@ -73,13 +83,24 @@ internal class TokenStore internal constructor(
             }
         }
         store.edit { prefs ->
-            prefs[key(deviceKey)] = encrypted
+            prefs[key(tokenKey)] = encrypted
         }
     }
 
-    override suspend fun remove(deviceKey: String) {
+    override suspend fun remove(tokenKey: String) {
         store.edit { prefs ->
-            prefs.remove(key(deviceKey))
+            prefs.remove(key(tokenKey))
+        }
+    }
+
+    override suspend fun removeAllForDevice(deviceId: String) {
+        val idOnly = key(deviceId).name
+        val boundPrefix = "$idOnly$ADDRESS_SEPARATOR"
+        store.edit { prefs ->
+            prefs.asMap().keys
+                .map { it.name }
+                .filter { it == idOnly || it.startsWith(boundPrefix) }
+                .forEach { prefs.remove(stringPreferencesKey(it)) }
         }
     }
 
@@ -106,5 +127,5 @@ internal class TokenStore internal constructor(
         }
     }
 
-    private fun key(deviceKey: String) = stringPreferencesKey("token:$deviceKey")
+    private fun key(tokenKey: String) = stringPreferencesKey("token:$tokenKey")
 }

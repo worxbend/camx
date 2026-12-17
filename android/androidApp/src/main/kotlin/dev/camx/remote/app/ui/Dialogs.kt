@@ -62,7 +62,7 @@ fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("API token for ${device.name}") },
+        title = { Text(tokenPromptTitle(device)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),

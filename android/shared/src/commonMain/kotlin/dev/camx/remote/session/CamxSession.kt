@@ -116,6 +116,8 @@ class CamxSession(
     private var mutationRevision = 0
     private var armUnconfirmed = false
     private var stopPending = false
+    /** A state adopted since the latest STOP (same generation) showed the latch: that STOP certainly landed. */
+    private var latchSeenSinceStop = false
     private var lastOfflineMessage = MSG_OFFLINE
     private var pendingOp: String? = null
     private var notice: Notice? = null
@@ -211,6 +213,7 @@ class CamxSession(
         stopGeneration++
         armUnconfirmed = false
         stopPending = wasHazardous
+        latchSeenSinceStop = false
         lastSentSeq = null
         // STOP rotates the epoch on the camera, so the cached epoch/seq are stale even before the reply:
         // the next command re-reads state instead of drawing a "stale" rejection blamed on another controller.
@@ -240,10 +243,9 @@ class CamxSession(
             is Reply.State -> adopt(reply.state, Command.Stop, token.generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
             Reply.Timeout, is Reply.Failed -> {
-                // Only a read issued after this STOP (same generation and revision) can clear needsRefresh. If it
-                // already shows the latch, the STOP landed and just its reply was lost: no "press STOP again".
-                val latchObserved = !needsRefresh && known?.stopped == true
-                if (!latchObserved) {
+                // A state read after this STOP already showed the latch: the STOP landed and only its reply was
+                // lost, so no "press STOP again" (even if a later read failed and the link went offline meanwhile).
+                if (!latchSeenSinceStop) {
                     stopPending = token.wasHazardous
                     needsRefresh = true
                     notify(MSG_STOP_UNCONFIRMED)
@@ -441,6 +443,7 @@ class CamxSession(
             seqExhaustedEpoch = null
         }
         if (!owned) jogTracker.dropJog()
+        if (next.stopped) latchSeenSinceStop = true
         known = next
         needsRefresh = false
         link = Link.Online

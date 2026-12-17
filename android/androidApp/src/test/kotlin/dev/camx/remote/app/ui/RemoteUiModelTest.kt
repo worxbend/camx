@@ -394,14 +394,34 @@ class RemoteUiModelTest {
     }
 
     @Test
-    fun tokenPromptNamesTheAddressTheTokenWillBeBoundTo() {
+    fun searchingHeaderNeverSuggestsAddingByIpWhileLocalNetworkIsBlocked() {
+        val blocked = searchingHeaderCopy(count = 0, isSearching = false, localNetworkBlocked = true)
+        assertEquals("Local network access off", blocked.status)
+        assertFalse("by IP" in blocked.subtitle, blocked.subtitle)
+
         assertEquals(
-            "Enter the API_TOKEN set in the firmware of the camera at 192.168.1.40. " +
-                "It is stored on this phone only, for this address.",
-            tokenPromptText(sampleDevice),
+            SearchingHeaderCopy("Discovery paused", "Broadcast discovery unavailable. Add the camera by IP below."),
+            searchingHeaderCopy(count = 0, isSearching = false, localNetworkBlocked = false),
         )
-        val moved = sampleDevice.copy(host = "192.168.1.66", port = 8080)
-        assertTrue("camera at 192.168.1.66:8080." in tokenPromptText(moved))
+        fun searching(count: Int) = searchingHeaderCopy(count, isSearching = true, localNetworkBlocked = false).status
+        assertEquals("Searching for cameras…", searching(0))
+        assertEquals("1 camera found", searching(1))
+        assertEquals("3 cameras found", searching(3))
+        assertEquals(DiscoverUiState(localNetworkBlocked = true), DiscoverUiState(localNetworkBlocked = true))
+        assertNotEquals(DiscoverUiState(localNetworkBlocked = true), DiscoverUiState())
+    }
+
+    @Test
+    fun tokenPromptTitleIsTheAddressTheTokenGoesToNotTheBeaconName() {
+        // A spoofed beacon from .66 may call itself after the trusted address.
+        val spoof = sampleDevice.copy(name = "camx-studio (192.168.1.40)", host = "192.168.1.66")
+        assertEquals("API token for 192.168.1.66", tokenPromptTitle(spoof))
+        assertEquals("API token for 192.168.1.66:8080", tokenPromptTitle(spoof.copy(port = 8080)))
+        assertEquals(
+            "Enter the API_TOKEN set in the firmware of \u201Ccamx-studio (192.168.1.40)\u201D. " +
+                "It is stored on this phone only and sent only to this address.",
+            tokenPromptText(spoof),
+        )
     }
 
     @Test
@@ -655,6 +675,17 @@ class RemoteUiModelTest {
         assertEquals(
             "Timing fault: position lost.\nTurn the head to a known pose,\nthen set the reference.",
             model(armed = false, referenced = false, fault = "timing_fault").jogPad.jogHint,
+        )
+        // Firmware stop(reason) always latches, so a timing fault is only ever reported alongside the latch:
+        // only the redundant "stopped" fault is folded into the latch badge.
+        assertEquals(
+            listOf(
+                StatusBadge("Armed", Tone.Good),
+                StatusBadge("No reference", Tone.Warn),
+                StatusBadge("STOP latched", Tone.Bad),
+                StatusBadge("Fault: timing fault", Tone.Bad),
+            ),
+            model(armed = true, referenced = false, fault = "timing_fault").statusRow.badges,
         )
     }
 

@@ -41,6 +41,7 @@ internal class CameraDiscoveryController(
     private val registry = DeviceRegistry()
     private val _discoveryError = MutableStateFlow<String?>(null)
     private val _freshnessTick = MutableStateFlow(0L)
+    private val _localNetworkBlocked = MutableStateFlow(false)
 
     private val discoveryJob = SingleFlightJob()
     private val freshnessJob = SingleFlightJob()
@@ -48,17 +49,21 @@ internal class CameraDiscoveryController(
 
     // Confined to parentScope's dispatcher (Main), like the SingleFlightJob slots above.
     private var discoveryRequested = false
-    private var localNetworkBlocked = false
+
+    /** Android 17+ without ACCESS_LOCAL_NETWORK: no LAN traffic at all, so cameras can neither be found nor reached. */
+    val isLocalNetworkBlocked: Boolean get() = _localNetworkBlocked.value
 
     val uiState: StateFlow<DiscoverUiState> = combine(
         registry.devices,
         _discoveryError,
         _freshnessTick,
-    ) { devices, discoveryError, _ ->
+        _localNetworkBlocked,
+    ) { devices, discoveryError, _, localNetworkBlocked ->
         val nowMs = clock()
         DiscoverUiState(
             devices = devices.map { toDiscoverDeviceItem(it, nowMs, SIGNAL_FADING_MS) },
             discoveryError = discoveryError,
+            localNetworkBlocked = localNetworkBlocked,
         )
     }
         .distinctUntilChanged()
@@ -82,7 +87,7 @@ internal class CameraDiscoveryController(
         discoveryRequested = true
         ensureSavedCamerasObserved()
         // While blocked, keep showing why; setLocalNetworkAccess(true) resumes the pending request.
-        if (localNetworkBlocked || discoveryJob.isActive) return
+        if (isLocalNetworkBlocked || discoveryJob.isActive) return
         _discoveryError.value = null
         discoveryJob.launchIfIdle(parentScope) {
             try {
@@ -116,8 +121,8 @@ internal class CameraDiscoveryController(
      * grant resumes discovery if the Discover screen still wants it.
      */
     fun setLocalNetworkAccess(granted: Boolean) {
-        if (localNetworkBlocked == !granted) return
-        localNetworkBlocked = !granted
+        if (isLocalNetworkBlocked == !granted) return
+        _localNetworkBlocked.value = !granted
         if (granted) {
             _discoveryError.value = null
             if (discoveryRequested) start()

@@ -33,12 +33,16 @@ internal val FoundDevice.endpointLabel: String
     get() = if (port != DEFAULT_HTTP_PORT) "$host:$port" else host
 
 /**
- * Token prompt body. It names the address because a saved token is only sent to the address it was entered
- * for: a prompt for a camera the user already set up means its address changed (or someone else claims it).
+ * Token prompt title: the address the token will be sent to. A saved token only goes to the address it was
+ * entered for, so a prompt for a camera the user already set up means its address changed (or someone else
+ * claims it). The beacon's name is attacker-controllable (it could read "cam (192.168.1.40)"), so it stays out.
  */
+internal fun tokenPromptTitle(device: FoundDevice): String = "API token for ${device.endpointLabel}"
+
+/** Token prompt body; names the camera as it introduced itself. */
 internal fun tokenPromptText(device: FoundDevice): String =
-    "Enter the API_TOKEN set in the firmware of the camera at ${device.endpointLabel}. " +
-        "It is stored on this phone only, for this address."
+    "Enter the API_TOKEN set in the firmware of \u201C${device.name}\u201D. " +
+        "It is stored on this phone only and sent only to this address."
 
 internal fun toDiscoverDeviceItem(
     device: FoundDevice,
@@ -46,12 +50,8 @@ internal fun toDiscoverDeviceItem(
     fadingThresholdMs: Long = SIGNAL_FADING_MS,
 ): DiscoverDeviceItem {
     val origin = if (device.isManual) "saved, added by IP" else device.firmware
-    val endpoint = device.endpointLabel
-    val detail = when {
-        endpoint.isEmpty() -> origin
-        origin.isEmpty() -> endpoint
-        else -> "$endpoint · $origin"
-    }
+    val endpoint = device.endpointLabel // never empty: FoundDevice requires a host
+    val detail = if (origin.isEmpty()) endpoint else "$endpoint · $origin"
     val lastSeenMs = device.lastSeenMs
     return DiscoverDeviceItem(
         key = device.key,
@@ -66,23 +66,28 @@ internal fun toDiscoverDeviceItem(
 class DiscoverUiState(
     devices: List<DiscoverDeviceItem> = emptyList(),
     val discoveryError: String? = null,
+    /** LAN access is denied (Android 17+): neither discovery nor connecting by IP can work until it is allowed. */
+    val localNetworkBlocked: Boolean = false,
 ) {
     val devices: List<DiscoverDeviceItem> = devices.toList()
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is DiscoverUiState) return false
-        return devices == other.devices && discoveryError == other.discoveryError
+        return devices == other.devices &&
+            discoveryError == other.discoveryError &&
+            localNetworkBlocked == other.localNetworkBlocked
     }
 
     override fun hashCode(): Int {
         var result = devices.hashCode()
         result = 31 * result + (discoveryError?.hashCode() ?: 0)
+        result = 31 * result + localNetworkBlocked.hashCode()
         return result
     }
 
     override fun toString(): String =
-        "DiscoverUiState(devices=$devices, discoveryError=$discoveryError)"
+        "DiscoverUiState(devices=$devices, discoveryError=$discoveryError, localNetworkBlocked=$localNetworkBlocked)"
 }
 
 @Immutable

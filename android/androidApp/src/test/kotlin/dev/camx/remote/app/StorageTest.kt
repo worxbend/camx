@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import dev.camx.remote.discovery.FoundDevice
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +89,41 @@ class StorageTest {
             assertNull(tokenStore.get("cam-a"))
             assertEquals("beta-token-456", tokenStore.get("cam-b"))
         }
+    }
+
+    @Test
+    fun tokenStoreRemovesEveryBindingOfOneCameraAndNothingElse() = runTest {
+        withTempDataStore("tokens-per-device") { store, _ ->
+            val tokenStore = TokenStore(store, AndroidKeyStoreTokenCipher(InMemoryTokenKeyBackend()))
+            val camera = FoundDevice("a1b2c3d4e5f6", "cam", "192.168.1.40", 80, "fw", lastSeenMs = 0L)
+            val otherCamera = FoundDevice("a1b2c3d4e5f7", "cam2", "192.168.1.41", 80, "fw", lastSeenMs = 0L)
+            val manual = FoundDevice.manual("192.168.1.42", 8080)
+            tokenStore.put(camera.tokenKey, "current-lease")
+            tokenStore.put(camera.copy(host = "192.168.1.39").tokenKey, "old-lease")
+            store.edit { it[stringPreferencesKey("token:a1b2c3d4e5f6")] = "legacy-plaintext" }
+            tokenStore.put(otherCamera.tokenKey, "other-camera")
+            tokenStore.put(manual.tokenKey, "manual")
+
+            tokenStore.removeAllForDevice(camera.key)
+
+            assertEquals(
+                setOf("token:a1b2c3d4e5f7@192.168.1.41:80", "token:ip:192.168.1.42:8080"),
+                store.data.first().asMap().keys.map { it.name }.toSet(),
+                "a near-identical id and manual cameras keep their tokens",
+            )
+            assertEquals("other-camera", tokenStore.get(otherCamera.tokenKey))
+            assertEquals("manual", tokenStore.get(manual.tokenKey))
+        }
+    }
+
+    @Test
+    fun tokenKeysKeepTheirStoredFormat() {
+        // Changing either format orphans every saved token on upgrade (and leaves it on disk), so both are pinned.
+        assertEquals("ip:192.168.1.50:8080", FoundDevice.manual("192.168.1.50", 8080).tokenKey)
+        assertEquals(
+            "a1b2c3d4e5f6@192.168.1.40:80",
+            FoundDevice("a1b2c3d4e5f6", "cam", "192.168.1.40", 80, "fw", lastSeenMs = 0L).tokenKey,
+        )
     }
 
     @Test

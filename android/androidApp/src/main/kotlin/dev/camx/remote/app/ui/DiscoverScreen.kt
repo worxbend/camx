@@ -1,6 +1,11 @@
 package dev.camx.remote.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -53,6 +58,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -81,6 +87,7 @@ private const val ITEM_HEADER = "header"
 private const val ITEM_SEARCHING = "searching"
 private const val ITEM_DEVICE = "device"
 private const val ITEM_DISCOVERY_ERROR = "discovery_error"
+private const val ITEM_LOCAL_NETWORK_SETTINGS = "local_network_settings"
 private const val ITEM_MANUAL_ADD = "manual_add"
 
 @Immutable
@@ -183,7 +190,11 @@ internal fun DiscoverContent(
             }
             item(key = ITEM_SEARCHING, contentType = ITEM_SEARCHING) {
                 SearchingHeader(
-                    count = beaconCount,
+                    copy = searchingHeaderCopy(
+                        count = beaconCount,
+                        isSearching = discoveryError == null,
+                        localNetworkBlocked = uiState.localNetworkBlocked,
+                    ),
                     isSearching = discoveryError == null,
                     modifier = ItemWidthModifier,
                 )
@@ -210,6 +221,14 @@ internal fun DiscoverContent(
                     )
                 }
             }
+            if (uiState.localNetworkBlocked) {
+                item(key = ITEM_LOCAL_NETWORK_SETTINGS, contentType = ITEM_LOCAL_NETWORK_SETTINGS) {
+                    val context = LocalContext.current
+                    Row(ItemWidthModifier) {
+                        TextButton(onClick = context::openAppDetailsSettings) { Text("Open settings") }
+                    }
+                }
+            }
             item(key = ITEM_MANUAL_ADD, contentType = ITEM_MANUAL_ADD) {
                 ManualAddCard(onAdd = onAddManual, modifier = ItemWidthModifier)
             }
@@ -217,23 +236,47 @@ internal fun DiscoverContent(
     }
 }
 
+@Immutable
+internal data class SearchingHeaderCopy(val status: String, val subtitle: String)
+
+internal fun searchingHeaderCopy(count: Int, isSearching: Boolean, localNetworkBlocked: Boolean): SearchingHeaderCopy =
+    when {
+        // Adding by IP cannot help either: without the permission no LAN request gets through.
+        localNetworkBlocked -> SearchingHeaderCopy(
+            status = "Local network access off",
+            subtitle = "Cameras on this Wi-Fi can't be found or controlled until it is allowed.",
+        )
+        !isSearching -> SearchingHeaderCopy(
+            status = "Discovery paused",
+            subtitle = "Broadcast discovery unavailable. Add the camera by IP below.",
+        )
+        else -> SearchingHeaderCopy(
+            status = when (count) {
+                0 -> "Searching for cameras…"
+                1 -> "1 camera found"
+                else -> "$count cameras found"
+            },
+            subtitle = "Listening for beacons. Phone and camera must share a network.",
+        )
+    }
+
+/** Opens this app's system settings page, where Nearby devices (local network) access is granted. */
+private fun Context.openAppDetailsSettings() {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        // No settings activity on this device profile; the message above still tells the user what to allow.
+    }
+}
+
 @Composable
 private fun SearchingHeader(
-    count: Int,
+    copy: SearchingHeaderCopy,
     isSearching: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val status = when {
-        !isSearching -> "Discovery paused"
-        count == 0 -> "Searching for cameras…"
-        count == 1 -> "1 camera found"
-        else -> "$count cameras found"
-    }
-    val subtitle = if (isSearching) {
-        "Listening for beacons. Phone and camera must share a network."
-    } else {
-        "Broadcast discovery unavailable. Add the camera by IP below."
-    }
     SectionCard(modifier.animateContentSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (isSearching) {
@@ -243,9 +286,9 @@ private fun SearchingHeader(
             }
             Spacer(Modifier.width(18.dp))
             Column(Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
-                Text(status, style = MaterialTheme.typography.titleLarge)
+                Text(copy.status, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    subtitle,
+                    copy.subtitle,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

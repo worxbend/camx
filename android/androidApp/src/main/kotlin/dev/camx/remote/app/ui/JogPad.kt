@@ -138,6 +138,8 @@ fun JogPad(
     onJog: (JogVector) -> Unit,
     onNudge: (JogVector) -> Unit,
     modifier: Modifier = Modifier,
+    /** False when the caller draws [JogPadDisabledHint] itself, e.g. wider than a height-bound landscape pad. */
+    showDisabledHint: Boolean = true,
 ) {
     val haptics = LocalHapticFeedback.current
     val onJogState = rememberUpdatedState(onJog)
@@ -174,7 +176,7 @@ fun JogPad(
             knobState = knobState,
             modifier = Modifier.fillMaxSize(),
         )
-        if (!enabled && disabledHint.isNotEmpty()) {
+        if (showDisabledHint && !enabled && disabledHint.isNotEmpty()) {
             JogPadDisabledHint(
                 hint = disabledHint,
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -292,7 +294,7 @@ private fun JogPadCanvas(
 }
 
 @Composable
-private fun JogPadDisabledHint(
+internal fun JogPadDisabledHint(
     hint: String,
     modifier: Modifier = Modifier,
 ) {
