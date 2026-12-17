@@ -2,13 +2,12 @@ package dev.camx.remote.app
 
 import android.content.Context
 import androidx.datastore.core.DataStore
-import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.camx.remote.client.isValidApiToken
+import dev.camx.remote.discovery.FoundDevice
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -17,8 +16,17 @@ import java.io.IOException
 
 private val Context.tokens by preferencesDataStore(
     name = "camx_tokens",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = resetOnCorruption,
 )
+
+/**
+ * Storage key for [this] camera's API token. Beacon ids are unauthenticated: anyone on the Wi-Fi can advertise
+ * a saved camera's id from another address. A discovered camera's token is therefore bound to the address it
+ * was entered for, so a beacon from a new address gets a token prompt naming that address instead of the saved
+ * token. Manual cameras are keyed by their address already.
+ */
+internal val FoundDevice.tokenKey: String
+    get() = if (isManual) key else "$key@$host:$port"
 
 internal interface TokenRepository {
     suspend fun get(deviceKey: String): String?
@@ -27,7 +35,7 @@ internal interface TokenRepository {
 }
 
 /**
- * API tokens keyed by device id, encrypted at rest in app-private storage excluded from backup.
+ * API tokens keyed by [tokenKey], encrypted at rest in app-private storage excluded from backup.
  * Tokens are never logged.
  */
 internal class TokenStore internal constructor(

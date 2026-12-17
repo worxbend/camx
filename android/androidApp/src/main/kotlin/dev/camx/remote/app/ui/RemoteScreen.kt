@@ -120,10 +120,12 @@ internal fun resolveRemoteLayout(
         heightDp >= TALL_WIDE_MIN_HEIGHT &&
         fontScale.isFinite() &&
         fontScale < LARGE_FONT_SCALE_THRESHOLD
+    // One-row labels ("Reference") grow with the font, so the room they need scales with it too: without that,
+    // 1.1-1.29 font scales ellipsize the label on 360 dp phones. From LARGE_FONT_SCALE_THRESHOLD up, always wrap.
     val wrapControlButtons = !panelWidthDp.value.isFinite() ||
-        panelWidthDp < COMPACT_CONTROLS_PANEL_WIDTH ||
         !fontScale.isFinite() ||
-        fontScale >= LARGE_FONT_SCALE_THRESHOLD
+        fontScale >= LARGE_FONT_SCALE_THRESHOLD ||
+        panelWidthDp < COMPACT_CONTROLS_PANEL_WIDTH * fontScale.coerceAtLeast(1f)
     return RemoteLayoutSpec(
         isWide = isWide,
         readoutInLeftPane = readoutInLeftPane,

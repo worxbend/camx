@@ -228,21 +228,21 @@ class CamxViewModelTest {
         val manualItem = harness.vm.discoverUiState.value.devices.single()
         assertEquals("ip:192.168.1.50:8080", manualItem.key)
         val manualDevice = FoundDevice.manual("192.168.1.50", 8080)
-        harness.tokens.tokens[manualDevice.key] = "saved-token"
+        harness.tokens.tokens[manualDevice.tokenKey] = "saved-token"
         harness.vm.forget(manualDevice)
         runCurrent()
 
         assertTrue(harness.saved.addresses.value.isEmpty())
         assertTrue(harness.vm.discoverUiState.value.devices.isEmpty())
         assertNull(harness.vm.tokenRequest.value)
-        assertNull(harness.tokens.tokens[manualDevice.key])
+        assertNull(harness.tokens.tokens[manualDevice.tokenKey])
 
         // Non-manual devices are ignored by forget().
         val discovered = FoundDevice("a1b2c3d4e5f6", "cam", "192.168.1.2", 80, "1.3.0", lastSeenMs = 100L)
-        harness.tokens.tokens[discovered.key] = "keep-me"
+        harness.tokens.tokens[discovered.tokenKey] = "keep-me"
         harness.vm.forget(discovered)
         runCurrent()
-        assertEquals("keep-me", harness.tokens.tokens[discovered.key])
+        assertEquals("keep-me", harness.tokens.tokens[discovered.tokenKey])
 
         // Save IOException emits a user-visible message without crashing.
         harness.saved.failNextAdd = IOException("disk full")
@@ -258,7 +258,7 @@ class CamxViewModelTest {
         val deviceB = FoundDevice("bbbbbbbbbbbb", "cam-b", "192.168.1.20", 80, "1.3.0", 10L)
         val gateA = CompletableDeferred<String?>()
 
-        runVmTest(initialTokens = mapOf(deviceB.key to "token-b")) { harness ->
+        runVmTest(initialTokens = mapOf(deviceB.tokenKey to "token-b")) { harness ->
             val messages = mutableListOf<String>()
             val collector = backgroundScope.launch {
                 harness.vm.effects.collect { effect ->
@@ -268,7 +268,7 @@ class CamxViewModelTest {
             runCurrent()
 
             // Rapid tap: connect(A) suspends on token lookup, connect(B) cancels connect(A).
-            harness.tokens.deferredGet[deviceA.key] = gateA
+            harness.tokens.deferredGet[deviceA.tokenKey] = gateA
             harness.vm.connect(deviceA)
             runCurrent()
             harness.vm.connect(deviceB)
@@ -284,14 +284,14 @@ class CamxViewModelTest {
             harness.vm.submitToken(deviceA, "bad token\r\n")
             runCurrent()
             assertEquals(deviceA, harness.vm.tokenRequest.value)
-            assertNull(harness.tokens.tokens[deviceA.key])
+            assertNull(harness.tokens.tokens[deviceA.tokenKey])
             assertTrue(messages.any { it.contains("printable ASCII") })
 
             // Valid token saves, clears dialog, and opens session for deviceA.
             harness.vm.submitToken(deviceA, "valid-token-a")
             runCurrent()
             assertNull(harness.vm.tokenRequest.value)
-            assertEquals("valid-token-a", harness.tokens.tokens[deviceA.key])
+            assertEquals("valid-token-a", harness.tokens.tokens[deviceA.tokenKey])
             assertEquals(deviceA, harness.vm.activeDevice.value)
             assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
 
@@ -306,7 +306,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -386,7 +386,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -443,7 +443,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             onClose = { events += "onClose" },
         ) { harness ->
@@ -497,7 +497,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             createDispatcher = ::UnconfinedTestDispatcher,
         ) { harness ->
@@ -532,7 +532,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             createDispatcher = ::UnconfinedTestDispatcher,
         ) { harness ->
@@ -577,7 +577,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             createDispatcher = ::UnconfinedTestDispatcher,
         ) { harness ->
@@ -616,7 +616,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             onClose = { events += "onClose" },
         ) { harness ->
@@ -663,7 +663,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             onClose = { events += "onClose" },
         ) { harness ->
@@ -699,7 +699,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -763,7 +763,7 @@ class CamxViewModelTest {
                 }
             }
             val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
-            val tokens = FakeTokenRepository(mutableMapOf(device.key to "valid-token"))
+            val tokens = FakeTokenRepository(mutableMapOf(device.tokenKey to "valid-token"))
             val saved = FakeSavedCameraRepository()
             val lifecycle = FakeLifecycle(Lifecycle.State.STARTED)
             val store = ViewModelStore()
@@ -832,7 +832,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -862,8 +862,8 @@ class CamxViewModelTest {
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080),
             initialTokens = mapOf(
-                manual.key to "saved-manual-token",
-                discovered.key to "bad token with space",
+                manual.tokenKey to "saved-manual-token",
+                discovered.tokenKey to "bad token with space",
             ),
         ) { harness ->
             val messages = mutableListOf<String>()
@@ -878,7 +878,7 @@ class CamxViewModelTest {
             harness.saved.failNextRemove = IOException("disk full")
             harness.vm.forget(manual)
             runCurrent()
-            assertEquals("saved-manual-token", harness.tokens.tokens[manual.key])
+            assertEquals("saved-manual-token", harness.tokens.tokens[manual.tokenKey])
             assertEquals(listOf("192.168.1.50" to 8080), harness.saved.addresses.value)
             assertTrue(messages.any { it == "Could not remove saved camera." })
 
@@ -970,7 +970,7 @@ class CamxViewModelTest {
         }
         val transportB = ScriptedTransport()
         runVmTest(
-            initialTokens = mapOf(deviceA.key to "token-a", deviceB.key to "token-b"),
+            initialTokens = mapOf(deviceA.tokenKey to "token-a", deviceB.tokenKey to "token-b"),
             transportFactory = { device, _ -> if (device.key == deviceA.key) transportA else transportB },
         ) { harness ->
             val messages = mutableListOf<String>()
@@ -1018,7 +1018,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             val messages = mutableListOf<String>()
@@ -1050,7 +1050,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -1079,7 +1079,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             val routeEmissions = mutableListOf<RemoteRouteState?>()
@@ -1134,7 +1134,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             onClose = { events += "onClose" },
         ) { harness ->
@@ -1178,7 +1178,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
             onClose = { events += "onClose" },
         ) { harness ->
@@ -1243,13 +1243,13 @@ class CamxViewModelTest {
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080, "192.168.1.60" to 80),
             initialTokens = mapOf(
-                manualConnecting.key to "tok-connecting",
-                manualActive.key to "tok-active",
+                manualConnecting.tokenKey to "tok-connecting",
+                manualActive.tokenKey to "tok-active",
             ),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             // In-flight connect for forgotten manual camera is cancelled before opening a session.
-            harness.tokens.deferredGet[manualConnecting.key] = tokenGate
+            harness.tokens.deferredGet[manualConnecting.tokenKey] = tokenGate
             harness.vm.connect(manualConnecting)
             runCurrent()
             harness.vm.forget(manualConnecting)
@@ -1258,7 +1258,7 @@ class CamxViewModelTest {
             runCurrent()
             assertNull(harness.vm.activeDevice.value)
             assertNull(harness.vm.tokenRequest.value)
-            assertNull(harness.tokens.tokens[manualConnecting.key])
+            assertNull(harness.tokens.tokens[manualConnecting.tokenKey])
             assertEquals(listOf("192.168.1.60" to 80), harness.saved.addresses.value)
 
             // Active armed manual camera stops, disconnects, and deletes persisted state on forget.
@@ -1275,7 +1275,7 @@ class CamxViewModelTest {
             assertNull(harness.vm.remoteRouteState.value)
             assertNull(harness.vm.activeSession.value)
             assertTrue(harness.saved.addresses.value.isEmpty())
-            assertNull(harness.tokens.tokens[manualActive.key])
+            assertNull(harness.tokens.tokens[manualActive.tokenKey])
         }
     }
 
@@ -1370,7 +1370,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080),
-            initialTokens = mapOf("a1b2c3d4e5f6" to "tok-live"),
+            initialTokens = mapOf("a1b2c3d4e5f6@192.168.1.40:80" to "tok-live"),
             beaconProvider = { beacons },
             transportFactory = { _, _ -> transport },
         ) { harness ->
@@ -1410,7 +1410,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             val discoverEmissions = mutableListOf<DiscoverUiState>()
@@ -1549,10 +1549,10 @@ class CamxViewModelTest {
         val validTokenGate = CompletableDeferred<String?>()
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080, "192.168.1.60" to 80),
-            initialTokens = mapOf(manualB.key to "tok-b"),
+            initialTokens = mapOf(manualB.tokenKey to "tok-b"),
         ) { harness ->
             // Forgetting manualA while its connect lookup is pending suppresses TokenDialog even when token is null.
-            harness.tokens.deferredGet[manualA.key] = missingTokenGate
+            harness.tokens.deferredGet[manualA.tokenKey] = missingTokenGate
             harness.vm.connect(manualA)
             runCurrent()
             harness.vm.forget(manualA)
@@ -1564,7 +1564,7 @@ class CamxViewModelTest {
             assertNull(harness.vm.tokenRequest.value)
 
             // Forgetting an unrelated device must not cancel manualB's in-flight connect.
-            harness.tokens.deferredGet[manualB.key] = validTokenGate
+            harness.tokens.deferredGet[manualB.tokenKey] = validTokenGate
             harness.vm.connect(manualB)
             runCurrent()
             harness.vm.forget(FoundDevice.manual("192.168.1.70", 80))
@@ -1583,7 +1583,7 @@ class CamxViewModelTest {
         val events = mutableListOf<String>()
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080),
-            initialTokens = mapOf(manual.key to "old-token"),
+            initialTokens = mapOf(manual.tokenKey to "old-token"),
         ) { harness ->
             harness.saved.deferredRemove["192.168.1.50" to 8080] = removeGate
             harness.saved.onRemove = { events += "saved-remove" }
@@ -1598,12 +1598,16 @@ class CamxViewModelTest {
             // submitToken() arrives before forget()'s trailing tokenRepository.remove runs.
             harness.vm.submitToken(manual, "new-token")
             runCurrent()
-            assertEquals("old-token", harness.tokens.tokens[manual.key], "submitToken must wait for storageMutex")
+            assertEquals("old-token", harness.tokens.tokens[manual.tokenKey], "submitToken must wait for storageMutex")
 
             removeGate.complete(Unit)
             runCurrent()
             assertEquals(listOf("saved-remove", "token-remove", "token-put"), events)
-            assertEquals("new-token", harness.tokens.tokens[manual.key], "forget's remove must not delete new token")
+            assertEquals(
+                "new-token",
+                harness.tokens.tokens[manual.tokenKey],
+                "forget's remove must not delete new token",
+            )
             assertEquals(manual, harness.vm.activeDevice.value)
             assertEquals(manual, harness.vm.remoteRouteState.value?.device)
             assertNull(harness.vm.tokenRequest.value)
@@ -1622,7 +1626,7 @@ class CamxViewModelTest {
             runCurrent()
             assertEquals(listOf("a1b2c3d4e5f6"), harness.vm.discoverUiState.value.devices.map { it.key })
 
-            harness.tokens.deferredGet[device.key] = tokenGate
+            harness.tokens.deferredGet[device.tokenKey] = tokenGate
             harness.vm.connect(device)
             runCurrent()
 
@@ -1739,7 +1743,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.onRemoteAction(RemoteAction.RequestToken)
@@ -1832,7 +1836,7 @@ class CamxViewModelTest {
         }
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -1955,7 +1959,7 @@ class CamxViewModelTest {
         val transport = ScriptedTransport()
         val device = FoundDevice("a1b2c3d4e5f6", "cam-1", "192.168.1.40", 80, "1.3.0", 0L)
         runVmTest(
-            initialTokens = mapOf(device.key to "valid-token"),
+            initialTokens = mapOf(device.tokenKey to "valid-token"),
             transportFactory = { _, _ -> transport },
         ) { harness ->
             harness.vm.connect(device)
@@ -1971,6 +1975,102 @@ class CamxViewModelTest {
     }
 
     @Test
+    fun spoofedBeaconForSavedCameraIdGetsTokenPromptInsteadOfSavedToken() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val openedWith = mutableListOf<Pair<String, String>>()
+        val trusted = FoundDevice("a1b2c3d4e5f6", "cam-studio", "192.168.1.40", 80, "camx-mini-1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(trusted.tokenKey to "saved-token"),
+            beaconProvider = { beacons },
+            transportFactory = { device, token ->
+                openedWith += device.host to token
+                ScriptedTransport()
+            },
+        ) { harness ->
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+            // Anyone on the Wi-Fi can advertise the saved camera's id from their own address.
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.66"))
+            runCurrent()
+
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+
+            assertEquals(emptyList(), openedWith, "the saved token must not be sent to an unconfirmed address")
+            assertEquals("192.168.1.66", harness.vm.tokenRequest.value?.host)
+            assertNull(harness.vm.activeDevice.value)
+
+            // Entering a token for the new address binds it there, keeps the trusted address's binding, and
+            // drops the legacy id-only entry (pre-binding format).
+            harness.tokens.tokens["a1b2c3d4e5f6"] = "legacy-token"
+            val prompted = assertNotNull(harness.vm.tokenRequest.value)
+            harness.vm.submitToken(prompted, "new-token")
+            runCurrent()
+            assertEquals(listOf("192.168.1.66" to "new-token"), openedWith)
+            assertEquals(
+                mapOf(trusted.tokenKey to "saved-token", "a1b2c3d4e5f6@192.168.1.66:80" to "new-token"),
+                harness.tokens.tokens.toMap(),
+            )
+        }
+    }
+
+    @Test
+    fun savedTokenIsReusedForTheAddressItWasEnteredFor() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val openedWith = mutableListOf<Pair<String, String>>()
+        val trusted = FoundDevice("a1b2c3d4e5f6", "cam-studio", "192.168.1.40", 80, "camx-mini-1.3.0", 0L)
+        runVmTest(
+            initialTokens = mapOf(trusted.tokenKey to "saved-token", "a1b2c3d4e5f6" to "legacy-token"),
+            beaconProvider = { beacons },
+            transportFactory = { device, token ->
+                openedWith += device.host to token
+                ScriptedTransport()
+            },
+        ) { harness ->
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+
+            assertEquals(listOf("192.168.1.40" to "saved-token"), openedWith)
+            assertNull(harness.vm.tokenRequest.value)
+        }
+    }
+
+    @Test
+    fun legacyIdOnlyTokenIsNeverSentAndIsDroppedWhenTheTokenIsReEntered() {
+        val beacons = MutableSharedFlow<Datagram>()
+        val openedWith = mutableListOf<Pair<String, String>>()
+        runVmTest(
+            initialTokens = mapOf("a1b2c3d4e5f6" to "legacy-token"),
+            beaconProvider = { beacons },
+            transportFactory = { device, token ->
+                openedWith += device.host to token
+                ScriptedTransport()
+            },
+        ) { harness ->
+            harness.vm.onDiscoverAction(DiscoverAction.StartDiscovery)
+            runCurrent()
+            beacons.emit(sampleBeacon("a1b2c3d4e5f6", "cam-studio", "192.168.1.40"))
+            runCurrent()
+
+            harness.vm.onDiscoverAction(DiscoverAction.Connect("a1b2c3d4e5f6"))
+            runCurrent()
+            val prompted = assertNotNull(harness.vm.tokenRequest.value, "id-only tokens are not trusted any more")
+            assertEquals(emptyList(), openedWith)
+
+            harness.vm.submitToken(prompted, "fresh-token")
+            runCurrent()
+
+            assertEquals(listOf("192.168.1.40" to "fresh-token"), openedWith)
+            assertEquals(mapOf("a1b2c3d4e5f6@192.168.1.40:80" to "fresh-token"), harness.tokens.tokens.toMap())
+        }
+    }
+
+    @Test
     fun connectAndSubmitTokenStopActiveDiscoveryCollector() {
         val beacons = MutableSharedFlow<Datagram>()
         var activeCollectors = 0
@@ -1978,7 +2078,7 @@ class CamxViewModelTest {
         val deviceB = FoundDevice("bbbbbbbbbbbb", "cam-b", "192.168.1.20", 80, "1.3.0", 0L)
 
         runVmTest(
-            initialTokens = mapOf(deviceA.key to "token-a"),
+            initialTokens = mapOf(deviceA.tokenKey to "token-a"),
             beaconProvider = {
                 flow {
                     activeCollectors++
@@ -2032,7 +2132,7 @@ class CamxViewModelTest {
         val events = mutableListOf<String>()
 
         runVmTest(initialSaved = listOf("192.168.1.50" to 8080)) { harness ->
-            harness.tokens.deferredPut[manual.key] = putGate
+            harness.tokens.deferredPut[manual.tokenKey] = putGate
             harness.tokens.onPut = { events += "token-put" }
             harness.saved.onRemove = { events += "saved-remove" }
             harness.tokens.onRemove = { events += "token-remove" }
@@ -2062,7 +2162,7 @@ class CamxViewModelTest {
             assertNull(harness.vm.remoteRouteState.value)
             assertNull(harness.vm.tokenRequest.value)
             assertTrue(harness.saved.addresses.value.isEmpty(), "saved camera must be removed")
-            assertNull(harness.tokens.tokens[manual.key], "newly written token must be removed by forget()")
+            assertNull(harness.tokens.tokens[manual.tokenKey], "newly written token must be removed by forget()")
         }
     }
 
@@ -2077,7 +2177,7 @@ class CamxViewModelTest {
         val rotatedTransport = ScriptedTransport()
 
         runVmTest(
-            initialTokens = mapOf(device.key to "stale-token"),
+            initialTokens = mapOf(device.tokenKey to "stale-token"),
             transportFactory = { _, token ->
                 when (token) {
                     "fresh-token" -> freshTransport
@@ -2108,7 +2208,7 @@ class CamxViewModelTest {
             harness.vm.submitToken(device, "fresh-token")
             runCurrent()
             assertNull(harness.vm.tokenRequest.value)
-            assertEquals("fresh-token", harness.tokens.tokens[device.key])
+            assertEquals("fresh-token", harness.tokens.tokens[device.tokenKey])
             assertEquals(device, harness.vm.activeDevice.value)
             assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
             assertFalse(harness.vm.remoteRouteState.value?.uiModel?.showUnauthorizedBanner == true)
@@ -2128,7 +2228,7 @@ class CamxViewModelTest {
                 "replacing an armed session via submitToken() must send emergency STOP to the prior session",
             )
             assertNull(harness.vm.tokenRequest.value)
-            assertEquals("rotated-token", harness.tokens.tokens[device.key])
+            assertEquals("rotated-token", harness.tokens.tokens[device.tokenKey])
             assertEquals(device, harness.vm.activeDevice.value)
             assertEquals(Link.Online, harness.vm.activeSession.value?.state?.link)
             assertFalse(harness.vm.activeSession.value?.state?.owned == true)
@@ -2144,7 +2244,7 @@ class CamxViewModelTest {
 
         runVmTest(
             initialSaved = listOf("192.168.1.50" to 8080),
-            initialTokens = mapOf(manual.key to "deleted-token"),
+            initialTokens = mapOf(manual.tokenKey to "deleted-token"),
         ) { harness ->
             harness.saved.deferredRemove["192.168.1.50" to 8080] = removeGate
             harness.saved.onRemove = { events += "saved-remove" }
@@ -2167,7 +2267,7 @@ class CamxViewModelTest {
             runCurrent()
             assertEquals(listOf("saved-remove", "token-remove", "token-get"), events)
             assertTrue(harness.saved.addresses.value.isEmpty())
-            assertNull(harness.tokens.tokens[manual.key])
+            assertNull(harness.tokens.tokens[manual.tokenKey])
             assertNull(harness.vm.activeDevice.value, "connect() must not open a session with a deleted token")
             assertNull(harness.vm.activeSession.value)
             assertNull(harness.vm.remoteRouteState.value)
@@ -2184,8 +2284,8 @@ class CamxViewModelTest {
 
         runVmTest(
             initialTokens = mapOf(
-                manualForgotten.key to "stale-manual-token",
-                manualWithToken.key to "existing-valid-token",
+                manualForgotten.tokenKey to "stale-manual-token",
+                manualWithToken.tokenKey to "existing-valid-token",
             ),
         ) { harness ->
             harness.saved.deferredAdd["192.168.1.50" to 8080] = addGate
@@ -2207,7 +2307,7 @@ class CamxViewModelTest {
             assertEquals(listOf("saved-add", "saved-remove", "token-remove"), events)
             assertTrue(harness.saved.addresses.value.isEmpty(), "forgotten camera must not reappear")
             assertTrue(harness.vm.discoverUiState.value.devices.isEmpty())
-            assertNull(harness.tokens.tokens[manualForgotten.key])
+            assertNull(harness.tokens.tokens[manualForgotten.tokenKey])
             assertNull(harness.vm.activeDevice.value)
             assertNull(harness.vm.tokenRequest.value)
 

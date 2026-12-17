@@ -45,7 +45,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.TimeSource
+
+/** Upper bound for a cancelled beacon flow to finish once its socket is closed. */
+private const val JOIN_DEADLINE_MS = 5_000L
+
+/** Longer than [JOIN_DEADLINE_MS]: a regression where only the socket timeout wakes receive() fails the join. */
+private const val SO_TIMEOUT_PAST_JOIN_DEADLINE_MS = 10_000
 
 class CamxClientHostTest {
     private fun validStateJson(result: String = "ok"): String =
@@ -368,20 +373,19 @@ class CamxClientHostTest {
         assertEquals("127.0.0.1", datagram.sourceHost)
         assertEquals("""{"camx":1}""", datagram.payload.decodeToString())
 
-        // Cancellation must wake socket.receive() promptly rather than waiting for the 1 s soTimeout.
+        // Cancellation must wake socket.receive() by closing the socket: the soTimeout backstop is set past the
+        // join deadline, so a missing close fails here deterministically instead of racing a wall-clock bound.
         val cancelBound = CompletableDeferred<Int>()
         val collector = launch(Dispatchers.IO) {
             udpBeaconDatagrams(
                 port = 0,
                 ioDispatcher = Dispatchers.IO,
                 onBound = { cancelBound.complete(it) },
+                soTimeoutMs = SO_TIMEOUT_PAST_JOIN_DEADLINE_MS,
             ).collect { }
         }
         withTimeout(5_000) { cancelBound.await() }
-        val start = TimeSource.Monotonic.markNow()
-        withTimeout(5_000) { collector.cancelAndJoin() }
-        val elapsedMs = start.elapsedNow().inWholeMilliseconds
-        assertTrue(elapsedMs < 500, "cancellation took ${elapsedMs}ms (expected immediate wakeup)")
+        withTimeout(JOIN_DEADLINE_MS) { collector.cancelAndJoin() }
     }
 
     @Test
@@ -491,6 +495,7 @@ class CamxClientHostTest {
                 port = 0,
                 ioDispatcher = trackingIo,
                 onBound = { bound.complete(it) },
+                soTimeoutMs = SO_TIMEOUT_PAST_JOIN_DEADLINE_MS,
             ).collect { }
         }
         try {
@@ -507,12 +512,11 @@ class CamxClientHostTest {
                 withTimeout(5_000) { cancelCompleted.await() }
                 withTimeout(5_000) { closeDispatched.await() }
 
-                val start = TimeSource.Monotonic.markNow()
+                // Only the held close can wake receive(): the flow stays blocked until it is released.
+                assertFalse(collector.isCompleted, "receive() woke before the socket was closed")
                 releaseClose.countDown()
-                withTimeout(5_000) { collector.join() }
-                val elapsedMs = start.elapsedNow().inWholeMilliseconds
+                withTimeout(JOIN_DEADLINE_MS) { collector.join() }
 
-                assertTrue(elapsedMs < 500, "cancellation took ${elapsedMs}ms (expected immediate wakeup)")
                 val worker = closeThread.get()
                 assertTrue(
                     worker != null && worker != cancellerThread,

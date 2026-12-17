@@ -32,7 +32,9 @@ import dev.camx.remote.protocol.Preset
 
 private const val PRESET_COLUMNS_WIDE = 4
 private const val PRESET_COLUMNS_COMPACT = 2
-private val COMPACT_PRESET_PANEL_WIDTH = 300.dp
+// Text width per 4-column tile is (panel - 40 card - 30 gaps) / 4 - 20 tile padding. From 316 dp it fits each
+// stacked angle line ("-170°", about 32 dp x fontScale in labelSmall) below LARGE_FONT_SCALE_THRESHOLD.
+private val COMPACT_PRESET_PANEL_WIDTH = 316.dp
 private val COMPACT_OUTER_HORIZONTAL_PADDING = 40.dp
 private val PRESET_ROWS_4_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_WIDE)
 private val PRESET_ROWS_2_COL: List<List<Int>> = (0 until PRESET_SLOTS).chunked(PRESET_COLUMNS_COMPACT)
@@ -57,7 +59,6 @@ internal fun resolvePresetTapMode(
 }
 
 internal fun resolvePresetColumnsForPanel(panelWidthDp: Dp, fontScale: Float): Int {
-    // 300dp inside SectionCard's 40dp horizontal padding keeps 4-column tiles above the 48dp touch minimum.
     val useTwoColumns = !panelWidthDp.value.isFinite() ||
         panelWidthDp < COMPACT_PRESET_PANEL_WIDTH ||
         !fontScale.isFinite() ||
@@ -117,11 +118,28 @@ fun PresetGrid(
     }
 }
 
-private data class PresetTileCopy(
+internal data class PresetTileCopy(
     val title: String,
+    /** Pan and tilt on separate lines: side by side they were ellipsized on 4-column phone tiles. */
     val detail: String,
     val spokenDescription: String,
 )
+
+internal fun presetTileCopy(slot: Int, preset: Preset): PresetTileCopy {
+    val title = preset.name.ifEmpty { if (preset.valid) "Preset ${slot + 1}" else "Empty" }
+    val detail = if (preset.valid) {
+        "${formatDegrees(preset.pan, 0)}\n${formatDegrees(preset.tilt, 0)}"
+    } else {
+        " "
+    }
+    val spokenDescription = if (preset.valid) {
+        val namePart = if (preset.name.isNotEmpty()) ", ${preset.name}" else ""
+        "Preset ${slot + 1}$namePart, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
+    } else {
+        "Preset ${slot + 1}, empty"
+    }
+    return PresetTileCopy(title = title, detail = detail, spokenDescription = spokenDescription)
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -135,21 +153,7 @@ private fun PresetTile(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val copy = remember(slot, preset) {
-        val title = preset.name.ifEmpty { if (preset.valid) "Preset ${slot + 1}" else "Empty" }
-        val detail = if (preset.valid) {
-            "${formatDegrees(preset.pan, 0)} ${formatDegrees(preset.tilt, 0)}"
-        } else {
-            " "
-        }
-        val spokenDescription = if (preset.valid) {
-            val namePart = if (preset.name.isNotEmpty()) ", ${preset.name}" else ""
-            "Preset ${slot + 1}$namePart, pan ${formatDegrees(preset.pan)}, tilt ${formatDegrees(preset.tilt)}"
-        } else {
-            "Preset ${slot + 1}, empty"
-        }
-        PresetTileCopy(title = title, detail = detail, spokenDescription = spokenDescription)
-    }
+    val copy = remember(slot, preset) { presetTileCopy(slot, preset) }
     val containerColor = if (preset.valid) scheme.primaryContainer else scheme.surfaceContainerHigh
     val titleColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurface
     val metaColor = if (preset.valid) scheme.onPrimaryContainer else scheme.onSurfaceVariant
@@ -213,7 +217,8 @@ private fun PresetTile(
                 text = copy.detail,
                 style = NumericLabelSmallStyle,
                 color = metaColor,
-                maxLines = 1,
+                minLines = 2, // empty tiles keep the height of saved ones
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }

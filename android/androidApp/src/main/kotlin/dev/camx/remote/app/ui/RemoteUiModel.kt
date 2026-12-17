@@ -28,13 +28,25 @@ data class DiscoverDeviceItem(
     val isFading: Boolean,
 )
 
+/** The camera's address as shown to the user: host, plus the port when it is not the HTTP default. */
+internal val FoundDevice.endpointLabel: String
+    get() = if (port != DEFAULT_HTTP_PORT) "$host:$port" else host
+
+/**
+ * Token prompt body. It names the address because a saved token is only sent to the address it was entered
+ * for: a prompt for a camera the user already set up means its address changed (or someone else claims it).
+ */
+internal fun tokenPromptText(device: FoundDevice): String =
+    "Enter the API_TOKEN set in the firmware of the camera at ${device.endpointLabel}. " +
+        "It is stored on this phone only, for this address."
+
 internal fun toDiscoverDeviceItem(
     device: FoundDevice,
     nowMs: Long,
     fadingThresholdMs: Long = SIGNAL_FADING_MS,
 ): DiscoverDeviceItem {
     val origin = if (device.isManual) "saved, added by IP" else device.firmware
-    val endpoint = if (device.port != DEFAULT_HTTP_PORT) "${device.host}:${device.port}" else device.host
+    val endpoint = device.endpointLabel
     val detail = when {
         endpoint.isEmpty() -> origin
         origin.isEmpty() -> endpoint

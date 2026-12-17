@@ -70,12 +70,14 @@ internal fun udpBeaconDatagrams(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     acquireLock: () -> WifiManager.MulticastLock? = { null },
     onBound: (Int) -> Unit = {},
+    // Backstop wake-up for receive(); tests raise it so only the cancellation close can wake receive() in time.
+    soTimeoutMs: Int = SOCKET_SO_TIMEOUT_MS,
 ): Flow<Datagram> = flow {
     currentCoroutineContext().ensureActive()
     val lock = acquireLock()
     var socket: DatagramSocket? = null
     try {
-        val udpSocket = openBroadcastSocket().also { socket = it }
+        val udpSocket = openBroadcastSocket(soTimeoutMs).also { socket = it }
         coroutineScope {
             // Close on ioDispatcher so receive() wakes promptly without blocking the cancelling thread (e.g. Main).
             val closer = launch(ioDispatcher, start = CoroutineStart.UNDISPATCHED) {
@@ -102,10 +104,10 @@ internal fun udpBeaconDatagrams(
     }
 }.flowOn(ioDispatcher)
 
-private fun openBroadcastSocket(): DatagramSocket = DatagramSocket(null).apply {
+private fun openBroadcastSocket(soTimeoutMs: Int): DatagramSocket = DatagramSocket(null).apply {
     reuseAddress = true
     broadcast = true
-    soTimeout = SOCKET_SO_TIMEOUT_MS
+    soTimeout = soTimeoutMs
 }
 
 private suspend fun FlowCollector<Datagram>.receiveBeaconLoop(socket: DatagramSocket) {

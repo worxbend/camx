@@ -2,10 +2,8 @@ package dev.camx.remote.app
 
 import android.content.Context
 import androidx.datastore.core.DataStore
-import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.camx.remote.discovery.parseManualAddress
@@ -14,7 +12,7 @@ import kotlinx.coroutines.flow.map
 
 private val Context.cameras by preferencesDataStore(
     name = "camx_cameras",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = resetOnCorruption,
 )
 
 internal interface SavedCameraRepository {

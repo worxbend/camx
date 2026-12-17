@@ -41,6 +41,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -284,6 +285,41 @@ class SessionTest {
             camera.commands("jog").any { it.requireString("pan") == "0.0" && it.requireString("tilt") == "0.4" },
         )
         assertTrue(session.state.value.jogActive)
+    }
+
+    /** The renewed vector must change: brake to zero first, then (once idle) send [to]; [from] is never renewed. */
+    private suspend fun TestScope.assertBrakesThenReaims(from: JogVector, to: JogVector) {
+        fun JsonObject.isJog(vector: JogVector) =
+            requireString("pan") == vector.pan.toString() && requireString("tilt") == vector.tilt.toString()
+
+        val camera = FakeCamera()
+        val session = jogThenSwitch(camera, from, to)
+        advanceTimeBy(300)
+        val jogs = camera.commands("jog")
+        assertTrue(jogs.firstOrNull()?.isJog(JogVector.Zero) == true, "must brake first: $jogs")
+        assertTrue(jogs.none { it.isJog(from) }, "old vector renewed: $jogs")
+        camera.moving = false
+        advanceTimeBy(300)
+        assertTrue(camera.commands("jog").any { it.isJog(to) }, "new vector never sent: ${camera.commands("jog")}")
+        assertTrue(session.state.value.jogActive)
+    }
+
+    @Test
+    fun largeSameDirectionSlowdownBrakesAndReaims() = runTest {
+        // Easing a full-speed drag for a precise approach must not keep renewing full speed.
+        assertBrakesThenReaims(JogVector(1.0, 0.0), JogVector(0.3, 0.0))
+    }
+
+    @Test
+    fun speedChangeExactlyAtReaimThresholdReaims() = runTest {
+        // 1.0 - 0.5 is exactly SessionTiming.reaimThreshold (0.5) in binary: the threshold is inclusive.
+        assertEquals(0.5, SessionTiming().reaimThreshold)
+        assertBrakesThenReaims(JogVector(1.0, 0.0), JogVector(0.5, 0.0))
+    }
+
+    @Test
+    fun addingAFastSecondAxisToARunningJogReaims() = runTest {
+        assertBrakesThenReaims(JogVector(0.4, 0.0), JogVector(0.4, 0.6))
     }
 
     @Test
@@ -724,6 +760,56 @@ class SessionTest {
         runCurrent()
         assertEquals(false, session.state.value.device?.armed, "late STOP reply must not clobber the newer state")
         assertEquals(true, session.state.value.device?.stopped)
+    }
+
+    @Test
+    fun lostStopReplyAfterAReadAlreadyShowsTheLatchRaisesNoFalseAlarm() = runTest {
+        val outcome = runStopWithLostReply(stopReachesCamera = true)
+
+        assertTrue(outcome.notices.none { it.text == MSG_STOP_UNCONFIRMED }, "notices: ${outcome.notices}")
+        assertFalse(outcome.session.needsEmergencyStop(), "the latch was observed; nothing is left to stop")
+        assertEquals(true, outcome.session.state.value.device?.stopped)
+    }
+
+    @Test
+    fun lostStopReplyWithoutAnObservedLatchStillWarns() = runTest {
+        val outcome = runStopWithLostReply(stopReachesCamera = false)
+
+        assertEquals(MSG_STOP_UNCONFIRMED, outcome.notices.lastOrNull()?.text, "notices: ${outcome.notices}")
+        assertTrue(outcome.session.needsEmergencyStop(), "an unconfirmed STOP must stay pending")
+    }
+
+    private class LostStopOutcome(val session: CamxSession, val notices: List<Notice>)
+
+    /** Arms, jogs, presses STOP, lets the loop read state while the STOP reply is in flight, then loses that reply. */
+    private suspend fun TestScope.runStopWithLostReply(stopReachesCamera: Boolean): LostStopOutcome {
+        val camera = FakeCamera()
+        val stopReply = CompletableDeferred<Reply>()
+        val transport = object : CamxTransport {
+            override suspend fun readState(): Reply = camera.readState()
+            override suspend fun command(body: String): Reply {
+                if (body != Command.Stop.encode(null, null)) return camera.command(body)
+                if (stopReachesCamera) camera.command(body)
+                return stopReply.await()
+            }
+        }
+        val session = CamxSession(transport, backgroundScope, now = { testScheduler.currentTime })
+        session.start()
+        runCurrent()
+        assertTrue(session.send(Command.Arm))
+        session.setJog(JogVector(0.5, 0.0))
+        advanceTimeBy(200)
+        assertTrue(session.needsEmergencyStop())
+        val notices = mutableListOf<Notice>()
+        backgroundScope.launch { session.notices.collect { notices += it } }
+        runCurrent()
+
+        session.setJog(JogVector.Zero)
+        session.stop()
+        advanceTimeBy(SessionTiming().tickMs * 2) // the loop re-reads state while the STOP reply is in flight
+        stopReply.complete(Reply.Timeout)
+        runCurrent()
+        return LostStopOutcome(session, notices)
     }
 
     @Test

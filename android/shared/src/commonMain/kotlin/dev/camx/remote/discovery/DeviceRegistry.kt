@@ -14,7 +14,10 @@ const val BEACON_EXPIRY_MS = 5_000L
 const val DEFAULT_HTTP_PORT = 80
 const val MAX_DISCOVERED_DEVICES = 64
 
-/** A camera the user can connect to. [key] also keys its stored token. */
+/**
+ * A camera the user can connect to. [key] is the beacon id, or `ip:host:port` for a camera added by address.
+ * Beacon ids are unauthenticated, so a client should not trust [key] alone to pick where a secret is sent.
+ */
 data class FoundDevice(
     val key: String,
     val name: String,

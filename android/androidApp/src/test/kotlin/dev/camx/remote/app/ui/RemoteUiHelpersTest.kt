@@ -7,6 +7,7 @@ import androidx.compose.ui.unit.dp
 import dev.camx.remote.protocol.JOG_DEFAULT_DEAD_ZONE
 import dev.camx.remote.protocol.JogVector
 import dev.camx.remote.protocol.PRESET_SLOTS
+import dev.camx.remote.protocol.Preset
 import dev.camx.remote.protocol.SPEED_SCALE_MAX
 import dev.camx.remote.protocol.SPEED_SCALE_MIN
 import kotlin.math.abs
@@ -288,7 +289,7 @@ class RemoteUiHelpersTest {
             RemoteLayoutSpec(
                 isWide = false,
                 readoutInLeftPane = false,
-                presetColumns = 4,
+                presetColumns = 2,
                 wrapControlButtons = true,
             ),
             resolveRemoteLayout(widthDp = 340.dp, heightDp = 800.dp, fontScale = 1.0f),
@@ -331,6 +332,25 @@ class RemoteUiHelpersTest {
             ),
             resolveRemoteLayout(widthDp = 360.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = (-20).dp),
         )
+    }
+
+    @Test
+    fun controlButtonsWrapBeforeTheReferenceLabelWouldEllipsizeAtModerateFontScales() {
+        // One-row label width per button: (panel - 40 card - 20 gaps) / 3 - 16 padding; "Reference" in
+        // labelLarge needs about 66 dp x fontScale, i.e. panel >= 198 x fontScale + 108.
+        fun wraps(widthDp: Dp, fontScale: Float) =
+            resolveRemoteLayout(widthDp = widthDp, heightDp = 800.dp, fontScale = fontScale).wrapControlButtons
+
+        assertFalse(wraps(360.dp, 1.0f), "panel 320 dp fits 66 dp labels at the default font")
+        assertTrue(wraps(360.dp, 1.1f), "panel 320 dp leaves 70.7 dp; the label needs 72.6 dp")
+        assertTrue(wraps(360.dp, 1.15f), "Android's first larger font step")
+        assertTrue(wraps(384.dp, 1.29f), "panel 344 dp leaves 78.7 dp; the label needs 85.1 dp")
+        assertFalse(wraps(411.dp, 1.15f), "panel 371 dp leaves 87.7 dp; the label needs 75.9 dp")
+        // Wide: right pane at 680 dp is 341 dp; at 1.29 the label would need 85.1 dp of 77.7 dp.
+        assertFalse(wraps(680.dp, 1.0f))
+        assertTrue(wraps(680.dp, 1.29f))
+        // Fonts smaller than default never wrap a panel that fits at 1.0.
+        assertFalse(wraps(360.dp, 0.85f))
     }
 
     @Test
@@ -389,7 +409,7 @@ class RemoteUiHelpersTest {
             RemoteLayoutSpec(
                 isWide = true,
                 readoutInLeftPane = false,
-                presetColumns = 4,
+                presetColumns = 2,
                 wrapControlButtons = true,
             ),
             resolveRemoteLayout(widthDp = 680.dp, heightDp = 800.dp, fontScale = 1.0f, horizontalInsetsDp = 72.dp),
@@ -604,10 +624,28 @@ class RemoteUiHelpersTest {
     }
 
     @Test
+    fun presetTileCopyStacksPanAndTiltSoNeitherIsEllipsized() {
+        val saved = presetTileCopy(slot = 2, preset = Preset(valid = true, pan = 165.0, tilt = -30.0, name = ""))
+        assertEquals("Preset 3", saved.title)
+        assertEquals("+165°\n−30°", saved.detail)
+        assertEquals("Preset 3, pan +165.0°, tilt −30.0°", saved.spokenDescription)
+
+        val named = presetTileCopy(slot = 0, preset = Preset(valid = true, pan = 0.0, tilt = 12.4, name = "Desk"))
+        assertEquals("Desk", named.title)
+        assertEquals("+0°\n+12°", named.detail)
+        assertEquals("Preset 1, Desk, pan +0.0°, tilt +12.4°", named.spokenDescription)
+
+        val empty = presetTileCopy(slot = 7, preset = Preset())
+        assertEquals(PresetTileCopy(title = "Empty", detail = " ", spokenDescription = "Preset 8, empty"), empty)
+    }
+
+    @Test
     fun resolvePresetColumnsForPanelSwitchesToTwoColumnsOnNarrowOrLargeFontPanels() {
-        assertEquals(4, resolvePresetColumnsForPanel(panelWidthDp = 300.dp, fontScale = 1.0f))
+        // 316 dp leaves (316 - 70) / 4 - 20 = 41.5 dp per tile line; "-170°" needs about 31.7 dp x 1.29 = 40.9 dp.
+        assertEquals(4, resolvePresetColumnsForPanel(panelWidthDp = 316.dp, fontScale = 1.29f))
         assertEquals(4, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = 1.29f))
-        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 299.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 315.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 300.dp, fontScale = 1.0f))
         assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 360.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD))
         assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = 500.dp, fontScale = 2.0f))
         assertEquals(2, resolvePresetColumnsForPanel(panelWidthDp = Dp.Unspecified, fontScale = 1.0f))
@@ -618,9 +656,10 @@ class RemoteUiHelpersTest {
 
     @Test
     fun resolvePresetColumnsSwitchesToTwoColumnsOnNarrowOrLargeFontWindows() {
-        assertEquals(4, resolvePresetColumns(windowWidthDp = 340.dp, fontScale = 1.0f))
+        assertEquals(4, resolvePresetColumns(windowWidthDp = 356.dp, fontScale = 1.0f))
         assertEquals(4, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = 1.29f))
-        assertEquals(2, resolvePresetColumns(windowWidthDp = 339.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 355.dp, fontScale = 1.0f))
+        assertEquals(2, resolvePresetColumns(windowWidthDp = 340.dp, fontScale = 1.0f))
         assertEquals(2, resolvePresetColumns(windowWidthDp = 412.dp, fontScale = LARGE_FONT_SCALE_THRESHOLD))
         assertEquals(2, resolvePresetColumns(windowWidthDp = 840.dp, fontScale = 2.0f))
         assertEquals(2, resolvePresetColumns(windowWidthDp = Dp.Unspecified, fontScale = 1.0f))

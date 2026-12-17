@@ -215,7 +215,7 @@ class CamxViewModel internal constructor(
                 }
                 if (cameraRemoved) {
                     runStorageIo(MSG_REMOVE_TOKEN_FAILED, fallback = Unit) {
-                        tokenRepository.remove(device.key)
+                        tokenRepository.remove(device.tokenKey)
                     }
                 }
                 cameraRemoved
@@ -230,7 +230,7 @@ class CamxViewModel internal constructor(
         launchConnect(device) {
             val token = storageMutex.withLock {
                 runStorageIo(MSG_READ_TOKEN_FAILED, fallback = null) {
-                    tokenRepository.get(device.key)
+                    tokenRepository.get(device.tokenKey)
                 }
             }
             ensureActive()
@@ -260,7 +260,9 @@ class CamxViewModel internal constructor(
         launchConnect(device) {
             storageMutex.withLock {
                 runStorageIo(MSG_SAVE_TOKEN_FAILED, fallback = Unit) {
-                    tokenRepository.put(device.key, token)
+                    // Drop the entry keyed by beacon id alone (before address binding); it is never read again.
+                    if (!device.isManual) tokenRepository.remove(device.key)
+                    tokenRepository.put(device.tokenKey, token)
                 }
             }
             ensureActive()

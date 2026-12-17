@@ -6,10 +6,10 @@ import dev.camx.remote.discovery.FoundDevice
 import dev.camx.remote.discovery.MAX_DISCOVERED_DEVICES
 import dev.camx.remote.discovery.parseManualAddress
 import dev.camx.remote.protocol.Beacon
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -19,6 +19,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+private const val CONCURRENCY_ROUNDS = 100
+private const val CONCURRENT_WORKERS = 8
 
 class RegistryTest {
     private fun beacon(
@@ -151,22 +154,58 @@ class RegistryTest {
     }
 
     @Test
-    fun handlesConcurrentUpdatesConsistently() = runTest {
-        val registry = DeviceRegistry()
-        coroutineScope {
-            repeat(8) { worker ->
-                launch(Dispatchers.Default) {
-                    repeat(25) { i ->
-                        val id = ((worker * 100 + i) % 32).toString(16).padStart(12, '0')
-                        registry.onBeacon(beacon(id), nowMs = (i + 1).toLong())
-                        if (i % 5 == 0) registry.expire(nowMs = 10L)
+    fun concurrentBeaconsAndManualAddsAreNeverLost() = runTest {
+        // Exactly MAX_DISCOVERED_DEVICES distinct ids, so no eviction: every interleaving ends in the same set.
+        val ids = List(MAX_DISCOVERED_DEVICES) { it.toString(16).padStart(12, '0') }
+        val chunks = ids.chunked(MAX_DISCOVERED_DEVICES / CONCURRENT_WORKERS)
+        repeat(CONCURRENCY_ROUNDS) { round ->
+            val registry = DeviceRegistry()
+            val start = CompletableDeferred<Unit>()
+            coroutineScope {
+                chunks.forEachIndexed { worker, chunk ->
+                    launch(Dispatchers.Default) {
+                        start.await()
+                        chunk.forEach { registry.onBeacon(beacon(it), nowMs = 1L) }
+                        registry.addManual("10.0.0.${worker + 1}", DEFAULT_HTTP_PORT)
                     }
                 }
+                start.complete(Unit)
             }
+            val keys = registry.devices.value.map { it.key }
+            assertEquals(ids, keys.take(ids.size), "round $round: discovered devices lost or misordered")
+            assertEquals(
+                chunks.indices.map { "ip:10.0.0.${it + 1}:$DEFAULT_HTTP_PORT" }.toSet(),
+                keys.drop(ids.size).toSet(),
+                "round $round: manual devices lost",
+            )
         }
-        val snapshot = registry.devices.first()
-        assertEquals(registry.devices.value, snapshot)
-        assertTrue(snapshot.size <= MAX_DISCOVERED_DEVICES)
+    }
+
+    @Test
+    fun expiryRacingFreshBeaconsDropsExactlyTheSilentDevices() = runTest {
+        val silent = List(MAX_DISCOVERED_DEVICES / 2) { "a" + it.toString(16).padStart(11, '0') }
+        val fresh = List(MAX_DISCOVERED_DEVICES / 2) { "b" + it.toString(16).padStart(11, '0') }
+        repeat(CONCURRENCY_ROUNDS) { round ->
+            val registry = DeviceRegistry(expiryMs = 5_000L)
+            silent.forEach { registry.onBeacon(beacon(it), nowMs = 0L) }
+            val start = CompletableDeferred<Unit>()
+            coroutineScope {
+                fresh.chunked(fresh.size / CONCURRENT_WORKERS).forEach { chunk ->
+                    launch(Dispatchers.Default) {
+                        start.await()
+                        chunk.forEach { registry.onBeacon(beacon(it), nowMs = 5_000L) }
+                    }
+                }
+                launch(Dispatchers.Default) {
+                    start.await()
+                    repeat(fresh.size) { registry.expire(nowMs = 5_000L) }
+                }
+                start.complete(Unit)
+            }
+            // Silent devices are never refreshed, so any expire() removes them; fresh ones are 0 ms old.
+            // A lost update would resurrect a silent device or drop a fresh one.
+            assertEquals(fresh, registry.devices.value.map { it.key }, "round $round")
+        }
     }
 
     @Test

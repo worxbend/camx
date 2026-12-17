@@ -240,9 +240,14 @@ class CamxSession(
             is Reply.State -> adopt(reply.state, Command.Stop, token.generation, reply.accepted)
             Reply.Unauthorized -> unauthorized()
             Reply.Timeout, is Reply.Failed -> {
-                stopPending = token.wasHazardous
-                needsRefresh = true
-                notify(MSG_STOP_UNCONFIRMED)
+                // Only a read issued after this STOP (same generation and revision) can clear needsRefresh. If it
+                // already shows the latch, the STOP landed and just its reply was lost: no "press STOP again".
+                val latchObserved = !needsRefresh && known?.stopped == true
+                if (!latchObserved) {
+                    stopPending = token.wasHazardous
+                    needsRefresh = true
+                    notify(MSG_STOP_UNCONFIRMED)
+                }
             }
         }
         publish()

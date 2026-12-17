@@ -394,6 +394,17 @@ class RemoteUiModelTest {
     }
 
     @Test
+    fun tokenPromptNamesTheAddressTheTokenWillBeBoundTo() {
+        assertEquals(
+            "Enter the API_TOKEN set in the firmware of the camera at 192.168.1.40. " +
+                "It is stored on this phone only, for this address.",
+            tokenPromptText(sampleDevice),
+        )
+        val moved = sampleDevice.copy(host = "192.168.1.66", port = 8080)
+        assertTrue("camera at 192.168.1.66:8080." in tokenPromptText(moved))
+    }
+
+    @Test
     fun discoverDeviceItemProjectsDetailAndStripsVolatileLastSeenMs() {
         val fresh1 = toDiscoverDeviceItem(sampleDevice.copy(lastSeenMs = 1_000L), nowMs = 1_000L)
         val fresh2 = toDiscoverDeviceItem(sampleDevice.copy(lastSeenMs = 2_000L), nowMs = 2_000L)

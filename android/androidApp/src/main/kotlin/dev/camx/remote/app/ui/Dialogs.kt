@@ -68,7 +68,7 @@ fun TokenDialog(device: FoundDevice, onDismiss: () -> Unit, onSubmit: (String) -
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("Enter the API_TOKEN set in the camera's firmware. It is stored on this phone only.")
+                Text(tokenPromptText(device))
                 OutlinedTextField(
                     value = token,
                     onValueChange = { token = it.trim() },
